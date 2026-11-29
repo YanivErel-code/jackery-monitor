@@ -383,6 +383,24 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-11-30T00:00:00+00:00",
+            "subsystem": "forecaster",
+            "summary": (
+                "SAME-DAY SOLAR SURPLUS. When the last two complete hours both "
+                "made at least 1.5x the estimate, solar_intraday_calibration "
+                "has reason='severe_site_surplus' and a 'surplus' block: "
+                "clearness (measured over the best that hour of day made in "
+                "the last 14 days, the lower of the two hours) and "
+                "hour_best_w. Each remaining hour today is raised part of the "
+                "way from the weather-based figure to clearness * "
+                "hour_best_w: weight 0.8 for the first hour, x0.8 per hour "
+                "after; never lowered; tomorrow untouched. Before this the "
+                "same-day adjustment ignored hours over 2x the estimate and "
+                "could add at most 20% (2026-11-29: forecast 100% cloud, "
+                "panels at 5x the estimate until 1 PM)."
+            ),
+        },
+        {
             "ts_iso": "2026-11-27T20:30:00+00:00",
             "subsystem": "forecaster/smart_charge",
             "summary": (

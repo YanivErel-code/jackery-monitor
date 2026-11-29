@@ -2087,6 +2087,25 @@ def test_intraday_solar_adjustment_never_changes_tomorrows_forecast(monkeypatch)
     assert result['forecast'][1]['solar_w'] == 400
 
 
+def test_a_day_running_sunnier_than_forecast_lifts_today_only(monkeypatch):
+    now = 1_790_000_000 // 86400 * 86400 + 12 * 3600
+    history = [{'ts': now - 48 * 3600, 'solar_w': 1000, 'output_w': 100, 'battery_pct': 40},
+               {'ts': now - 3600, 'solar_w': 1000, 'output_w': 100, 'battery_pct': 40}]
+    weather = [{'ts': now + 3600, 'ghi_w_m2': 100, 'cloud_cover_pct': 100},
+               {'ts': now + 25 * 3600, 'ghi_w_m2': 100, 'cloud_cover_pct': 100}]
+    monkeypatch.setattr(forecaster, 'fit_solar_coefficient', lambda *a: (4, 10))
+    monkeypatch.setattr(forecaster, 'fit_diurnal_shape', lambda *a, **kw: {})
+    monkeypatch.setattr(forecaster, 'fit_intraday_solar_scale', lambda *a, **kw: {'scale': 1.2, 'reason': 'x'})
+    monkeypatch.setattr(forecaster, 'fit_intraday_solar_surplus',
+                        lambda *a, **kw: {'clearness': 0.9, 'hour_best_w': {12: 2000.0}})
+    result = forecaster.build_forecast(history, weather, 40, 30240, now_ts=now)
+    # 400 W from the weather, pulled 0.8 of the way to 0.9 x 2000; the
+    # ordinary +20% is not stacked on top.
+    assert result['forecast'][0]['solar_w'] == pytest.approx(400 + 0.8 * 1400)
+    assert result['forecast'][1]['solar_w'] == 400
+    assert result['solar_intraday_calibration']['reason'] == 'severe_site_surplus'
+
+
 def _one_hour(solar_w, **extra):
     return [{"ts": 3600, "duration_h": 1.0, "solar_w": solar_w, "load_w": 900.0, **extra}]
 

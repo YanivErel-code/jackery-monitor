@@ -1,4 +1,4 @@
-"""Bounded same-day solar correction from completed, uncurtailed observations."""
+"""Bounded same-day solar correction from completed observations."""
 from __future__ import annotations
 
 import math
@@ -96,3 +96,82 @@ def fit_intraday_solar_scale(
     scale = max(0.8, min(1.2, 1 + 0.5 * (ratio - 1)))
     return {**result, 'scale': round(scale, 6), 'source': 'intraday_observations',
             'reason': 'consistent_same_day_bias'}
+
+
+# A day the weather model calls overcast that turns out sunny (2026-11-29:
+# 100% cloud forecast, panels at five times the estimate all morning).
+# Multiplying the rest of the day by the morning's ratio made past days worse
+# - a sunny morning says little about an afternoon the forecast already had
+# as sunny - so the estimate is instead pulled toward how clear the day is
+# running, measured against the best each hour has done lately, and the pull
+# fades hour by hour.
+SURPLUS_MIN_RATIO = 1.5          # both hours at least this far over the estimate
+SURPLUS_MIN_PREDICTED_W = 100.0
+SURPLUS_MIN_BEST_WH = 300.0      # an hour must have a real clear-day mark to compare with
+SURPLUS_BEST_DAYS = 14
+SURPLUS_WEIGHT = 0.8             # pull for the first hour ahead
+SURPLUS_DECAY = 0.8              # ...times this for each hour after it
+
+
+def fit_intraday_solar_surplus(
+    history: list[dict[str, Any]],
+    weather: list[dict[str, Any]],
+    coefficient: float,
+    diurnal_shape: dict[int, float],
+    *,
+    now_ts: float,
+    utc_offset_seconds: int = 0,
+) -> dict[str, Any] | None:
+    """The last two complete hours both made far more than the estimate.
+
+    Returns how clear today is running (measured over the best that hour of
+    day has made in the last fortnight, the lower of the two hours) and that
+    best for every hour, or None. Battery level and grid charging are not
+    conditions here: a full battery or a busy charger can only hold solar
+    down, never push it above the estimate.
+    """
+    if not _finite(now_ts) or not _finite(coefficient) or coefficient <= 0:
+        return None
+    day = int((now_ts + utc_offset_seconds) // 86400)
+    by_end = {int(w['ts']): w for w in weather
+              if _finite(w.get('ts')) and w['ts'] <= now_ts}
+    best: dict[int, float] = {}
+    today: dict[int, tuple[float, float]] = {}
+    for row in history:
+        ts, measured = row.get('ts'), row.get('solar_wh')
+        if not _finite(ts) or ts % 3600 or ts + 3600 > now_ts or not _finite(measured) or measured < 0:
+            continue
+        stamp = int(ts)
+        hour = ((stamp + utc_offset_seconds) % 86400) // 3600
+        age = day - (stamp + utc_offset_seconds) // 86400
+        if 1 <= age <= SURPLUS_BEST_DAYS:
+            best[hour] = max(best.get(hour, 0.0), float(measured))
+            continue
+        if age != 0 or row.get('history_complete') is not True or stamp in today:
+            continue
+        conditions = by_end.get(stamp + 3600)
+        irradiance = conditions.get('solar_irradiance_w_m2', conditions.get('ghi_w_m2')) if conditions else None
+        shape = diurnal_shape.get(hour, 1.0)
+        if not _finite(irradiance) or not _finite(shape):
+            continue
+        today[stamp] = (float(measured), coefficient * irradiance * shape)
+    last = int(now_ts // 3600) * 3600 - 3600
+    clearness = 1.0
+    for stamp in (last - 3600, last):
+        hour = ((stamp + utc_offset_seconds) % 86400) // 3600
+        measured, predicted = today.get(stamp, (0.0, 0.0))
+        mark = best.get(hour, 0.0)
+        if (predicted < SURPLUS_MIN_PREDICTED_W or mark < SURPLUS_MIN_BEST_WH
+                or measured < SURPLUS_MIN_RATIO * predicted):
+            return None
+        clearness = min(clearness, measured / mark)
+    return {'clearness': round(clearness, 4),
+            'hour_best_w': {hour: round(value, 1) for hour, value in sorted(best.items())}}
+
+
+def surplus_solar_w(base_w: float, surplus: dict[str, Any], local_hour: int, hours_ahead: int) -> float:
+    """An hour's estimate on a day running sunnier than forecast: part of the
+    way from the weather-based figure up to today's clearness, never down."""
+    target = surplus['clearness'] * surplus['hour_best_w'].get(local_hour, 0.0)
+    weight = SURPLUS_WEIGHT * SURPLUS_DECAY ** max(0, hours_ahead)
+    return base_w + weight * max(0.0, target - base_w)

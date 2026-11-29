@@ -36,7 +36,7 @@ from typing import Any
 
 from forecast_calibration import SocDrainBand, fit_system_residual
 from forecast_guard import LoadNowcast, PowerSample, fit_load_nowcast
-from solar_calibration import fit_intraday_solar_scale
+from solar_calibration import fit_intraday_solar_scale, fit_intraday_solar_surplus, surplus_solar_w
 
 log = logging.getLogger("forecaster")
 
@@ -2467,6 +2467,15 @@ def build_forecast(
         energy_history, weather_hourly, k, diurnal_shape,
         now_ts=now_ts, utc_offset_seconds=utc_offset_seconds,
     )
+    # Far sunnier than the weather said: that replaces the ordinary same-day
+    # adjustment, which is capped at +20% and ignores hours this far out.
+    solar_surplus = fit_intraday_solar_surplus(
+        energy_history, weather_hourly, k, diurnal_shape,
+        now_ts=now_ts, utc_offset_seconds=utc_offset_seconds,
+    )
+    if solar_surplus:
+        solar_intraday = {**solar_intraday, "scale": 1.0, "source": "intraday_observations",
+                          "reason": "severe_site_surplus", "surplus": solar_surplus}
     profile = fit_load_profile(energy_history, now_ts=now_ts,
                                car_load_w=car_load_w)
     # Per-device drain model: parasitic baseline (W) + percentage of
@@ -2572,6 +2581,8 @@ def build_forecast(
                     == (cutoff + utc_offset_seconds) // 86400)
         intraday_scale = solar_intraday["scale"] if same_day else 1.0
         solar_w_uncapped = max(0.0, k * solar_irradiance(w) * shape_factor * intraday_scale)
+        if solar_surplus and same_day:
+            solar_w_uncapped = surplus_solar_w(solar_w_uncapped, solar_surplus, lhod, len(forecast_hours))
         solar_w = solar_w_uncapped
         capped = False
         if solar_cap is not None and solar_w > solar_cap:
