@@ -43,7 +43,7 @@ def test_missing_battery_level_is_not_low(config):
 @pytest.mark.parametrize("headline, rule", [
     ({"state": "not_charging", "tone": "alert", "title": "The plug is on but the battery isn't charging.",
       "detail": "Check the charger cable."}, "charge_failed"),
-    ({"state": "hold", "tone": "alert", "title": "Charging is on hold while the dryer runs.",
+    ({"state": "hold", "tone": "alert", "title": "Grid charging is on hold while the dryer runs.",
       "detail": "On course to fall below the 10% reserve."}, "reserve_risk"),
     ({"state": "scheduled", "tone": "alert", "title": "Not charging.", "detail": "The plan cannot keep the reserve."},
      "reserve_risk"),
@@ -178,7 +178,7 @@ def test_live_content_only_exists_while_something_is_going_on():
     assert content == {"socPct": 42, "state": "charging", "status": "Charging",
                        "title": "Charging from the grid at $0.25 until 3 PM.", "tone": "ok",
                        "gridW": 1200, "solarW": 0, "outputW": 430, "untilTs": 5000.0}
-    assert alerts.live_content(_summary(state="hold"))["status"] == "Charging on hold"
+    assert alerts.live_content(_summary(state="hold"))["status"] == "Grid charging on hold"
     assert alerts.live_content(_summary(state="scheduled")) is None
     assert alerts.live_content({"battery": {}, "power": {}, "headline": None}) is None
 
@@ -208,7 +208,7 @@ def test_live_content_covers_charging_from_solar():
     assert alerts.live_content(_sunny(solar=99)) is None
     assert alerts.live_content(_sunny(), solar=False) is None
     # grid charging and a hold keep their own card while the sun is out
-    assert alerts.live_content(_sunny(state="hold"))["status"] == "Charging on hold"
+    assert alerts.live_content(_sunny(state="hold"))["status"] == "Grid charging on hold"
     # the closing state never claims solar is still charging
     assert alerts.live_content(_sunny(), final=True)["status"] == "Charging finished"
 
