@@ -684,7 +684,7 @@ async def test_live_activity_follows_charging(client, app, monkeypatch):
     now_state["state"] = "hold"
     await app._alerts_tick(now=2120)
     assert [c[0] for c in calls] == ["start", "update", "update", "start"]
-    assert calls[-1][1:] == ("Charging on hold", ("Charging on hold", "A headline."), True)   # only phones without a card
+    assert calls[-1][1:] == ("Grid charging on hold", ("Grid charging on hold", "A headline."), True)   # only phones without a card
     assert "end" not in [c[0] for c in calls]
 
     # switched off in settings: the card is ended at once, none is started

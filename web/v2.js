@@ -338,7 +338,7 @@
     const checks = [];
     const l = o.laundry;
     if (!l.enabled) checks.push(['warn', 'Laundry hold is off', 'Charging is not paused while the washer or dryer runs.']);
-    else if (l.blocked) checks.push(['warn', 'On hold for laundry', l.expected_finish_ts
+    else if (l.blocked) checks.push(['warn', 'Grid charging on hold for laundry', l.expected_finish_ts
       ? 'Charging is held while ' + l.names + ' runs, expected to finish around ' + clock(l.expected_finish_ts) + '.'
       : 'Charging is held while ' + l.names + ' runs.']);
     else if (l.monitoring_degraded) checks.push(['warn', 'Laundry status is uncertain', 'The washer or dryer is not reporting reliably.']);

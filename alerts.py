@@ -45,7 +45,7 @@ RULES: dict[str, tuple[str, dict[str, Any]]] = {
     "reserve_risk": ("Battery on course to fall below the reserve", {"enabled": True}),
     "charge_failed": ("Plug is on but the battery isn't charging", {"enabled": True}),
     "inverter_trip": ("AC output tripped on overload", {"enabled": True}),
-    "laundry_hold": ("Charging held by the washer or dryer for a long time",
+    "laundry_hold": ("Grid charging held by the washer or dryer for a long time",
                      {"enabled": True, "after_min": 120}),
     "offline": ("Lost contact with the battery", {"enabled": True, "after_min": 15}),
     "backup_failed": ("Backup failed", {"enabled": True}),
@@ -313,7 +313,7 @@ LIVE_SOLAR_MIN_W = 100.0
 # iOS ends a Live Activity that has run for eight hours; replace it before then.
 LIVE_MAX_AGE_S = 7.5 * 3600
 LIVE_STATUS = {
-    "charging": "Charging", "charging_peak": "Charging at peak rate", "hold": "Charging on hold",
+    "charging": "Charging", "charging_peak": "Charging at peak rate", "hold": "Grid charging on hold",
     "not_charging": "Not charging", "scheduled": "Charge scheduled", "solar_enough": "Solar is enough",
     "manual": "Automatic charging off",
 }

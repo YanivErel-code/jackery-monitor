@@ -83,7 +83,7 @@ def test_laundry_hold_names_the_appliance_and_flags_reserve_risk():
                     appliance_aliases={"d1": "Dryer", "w1": "Washer"})
     assert out["headline"]["state"] == "hold"
     assert out["headline"]["tone"] == "alert"
-    assert out["headline"]["title"] == "Charging is on hold while the dryer runs."
+    assert out["headline"]["title"] == "Grid charging is on hold while the dryer runs."
     assert "around 3:05 PM; charging can resume at 3:10 PM" in out["headline"]["detail"]
     assert "below the 10% reserve" in out["headline"]["detail"]
     assert out["laundry"]["blocked"] is True and out["laundry"]["names"] == "the dryer"
@@ -96,7 +96,7 @@ def test_laundry_hold_without_a_finish_estimate_still_explains_the_risk():
             "plan_feasible": False, "warnings": ["Reserve 10% cannot be maintained by this plan"]}
     head = _overview(snapshot=_snapshot(lg_protection=lg, schedule_projection=proj, planned_intervals=[]),
                      appliance_aliases={"d1": "Dryer", "w1": "Washer"})["headline"]
-    assert head["title"] == "Charging is on hold while the dryer and washer run."
+    assert head["title"] == "Grid charging is on hold while the dryer and washer run."
     assert head["detail"] == ("The battery is on course to fall below the 10% reserve before charging "
                               "can resume. Pause the appliance or reduce other loads.")
     assert head["tone"] == "alert"

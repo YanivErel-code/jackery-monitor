@@ -162,7 +162,7 @@ def activity(rows, tz_offset_seconds: int) -> list[dict]:
         if previous == "hold" and kind != "hold":
             minutes = round((ts - run_start["decided_at"]) / 60)
             events.append({"ts": ts, "kind": "hold_end", "title": "Laundry finished",
-                           "detail": f"Charging allowed again after {minutes} minutes on hold."})
+                           "detail": f"Grid charging allowed again after {minutes} minutes on hold."})
         if kind == "charging":
             events.append({"ts": ts, "kind": "charge_start", "title": "Charge started",
                            "detail": str(row.get("reason") or "")[:140]})
@@ -232,7 +232,7 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
                           "can resume. Pause the appliance or reduce other loads.")
         names = _names(lg, aliases)
         return {"state": "hold", "tone": "alert" if reserve_risk else "warn",
-                "title": f"Charging is on hold while {names} {'run' if ' and ' in names or ',' in names else 'runs'}.",
+                "title": f"Grid charging is on hold while {names} {'run' if ' and ' in names or ',' in names else 'runs'}.",
                 "detail": " ".join(detail)}
     if decision.get("action") == "on" and decision.get("executed"):
         current = next((b for b in blocks if b["start"] <= now < b["end"]), blocks[0] if blocks else None)
