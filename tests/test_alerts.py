@@ -386,6 +386,22 @@ def test_an_end_time_that_moves_by_seconds_is_not_worth_a_push():
     assert alerts.live_step(memory, hold(7120.0), 680) == "update"
 
 
+def test_a_hold_that_turns_into_a_risk_changes_colour_at_once():
+    """Same status, same wording, end time wobbling by seconds: only the
+    tone says the reserve is now at risk."""
+    def hold(tone, until):
+        summary = _summary(state="hold", grid=0, until=until)
+        summary["headline"]["tone"] = tone
+        return alerts.live_content(summary)
+
+    memory: dict = {}
+    assert alerts.live_step(memory, hold("warn", 5000.0), 0) == "start"
+    assert alerts.live_step(memory, hold("warn", 5020.0), 60) is None
+    assert alerts.live_step(memory, hold("alert", 5031.0), 120) == "update"
+    assert memory["content"]["tone"] == "alert"
+    assert alerts.live_step(memory, hold("alert", 5012.0), 180) is None
+
+
 def test_a_session_that_begins_while_the_finished_card_lingers_reuses_it():
     """Charging stops and the washer starts a hold five minutes later, or
     the dryer drops out for half a minute: one card throughout, never an

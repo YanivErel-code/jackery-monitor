@@ -65,9 +65,11 @@ def day_error(snapshot: dict, *, made_at: float, start_ts: int, start_soc: float
         car = min(float(row.get("solar_charge_plug_on_frac") or 0) * car_load_w,
                   max(0.0, output - plug_off_wh))
         # While it charges, the grid also carries the home on a unit set up
-        # that way; the rows hold that share to the minute (none on a unit
-        # whose AC input already includes the home). Crediting the whole
-        # hour's home use for an hour with any charging overstated it.
+        # that way; the rows hold that share to the minute. Crediting the
+        # whole hour's home use for an hour with any charging overstated
+        # it. (On a unit whose AC input already includes the home nothing
+        # is added here, which leaves the grid's help a little understated
+        # there: about a fifth of the home use while it charges.)
         carried = max(0.0, float(row.get("grid_wh") or 0) - ac)
         grid_wh += ac * efficiency + carried * (1 + overhead)
         car_wh += car * (1 + overhead)

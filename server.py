@@ -5350,6 +5350,10 @@ async def _live_activity_tick(memory: dict[str, Any], config: dict[str, Any],
             error = error and missing       # either one reaching a phone will do
     elif action == "update":
         error = await apns.live_update(content, now=now)
+        if error:
+            # The card still shows what it showed: send this again next
+            # pass instead of counting it as what the phone has.
+            memory["live"]["pushed_ts"] = now - alerts.LIVE_REFRESH_S
     elif action == "finish":
         error = await apns.live_update(alerts.live_content(summary, final=True), now=now)
     elif action == "end":
