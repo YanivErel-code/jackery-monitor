@@ -13,8 +13,11 @@ def snapshot(predicted_end=40.0, *, solar_w=0.0, output_w=500.0):
             "model": {"charge_efficiency": 0.9, "inverter_overhead_pct": 0.1}}
 
 
-def hours(*, output_wh=500.0, ac_wh=0.0, car_frac=0.0, solar_wh=0.0):
+def hours(*, output_wh=500.0, ac_wh=0.0, car_frac=0.0, solar_wh=0.0, carried_wh=0.0):
+    """`carried_wh` is the home use the grid carried while charging; history
+    rows report it inside `grid_wh`."""
     return [{"ts": START + hour * 3600, "output_wh": output_wh, "ac_input_wh": ac_wh,
+             "grid_wh": ac_wh + carried_wh,
              "solar_wh": solar_wh, "solar_charge_plug_on_frac": car_frac} for hour in range(23)]
 
 
@@ -34,9 +37,20 @@ def test_error_is_forecast_minus_measured_at_both_checks():
 
 def test_grid_charging_is_removed_before_comparing():
     plain = error(50.0)["error_next"]
-    charged = error(50.0, history={"ac_wh": 400.0})["error_next"]
+    # Charging all hour on a unit where the grid carries the home meanwhile.
+    charged = error(50.0, history={"ac_wh": 400.0, "carried_wh": 500.0})["error_next"]
     gained = 23 * (400 * 0.9 + 500 * 1.1) / CAPACITY * 100
     assert round(charged - plain, 1) == round(gained, 1)
+
+
+def test_only_the_home_use_the_grid_carried_is_credited_to_it():
+    plain = error(50.0)["error_next"]
+    # Charging for 24 minutes of each hour: the grid carried 200 of the 500 Wh.
+    part = error(50.0, history={"ac_wh": 400.0, "carried_wh": 200.0})["error_next"]
+    assert round(part - plain, 1) == round(23 * (400 * 0.9 + 200 * 1.1) / CAPACITY * 100, 1)
+    # A unit whose AC input already includes the home: nothing more to credit.
+    included = error(50.0, history={"ac_wh": 400.0})["error_next"]
+    assert round(included - plain, 1) == round(23 * 400 * 0.9 / CAPACITY * 100, 1)
 
 
 def test_car_charging_is_added_back_and_not_counted_as_home_use():

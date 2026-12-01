@@ -364,6 +364,28 @@ def test_live_step_starts_updates_on_change_refreshes_and_ends():
     assert alerts.live_step(memory, None, 1110 + alerts.LIVE_LINGER_S + 60) is None
 
 
+def test_an_end_time_that_moves_by_seconds_is_not_worth_a_push():
+    """During a laundry hold the time charging can resume wobbles with each
+    appliance reading. That pushed the card almost every minute."""
+    def hold(until):
+        return alerts.live_content(_summary(state="hold", grid=0, until=until))
+
+    memory: dict = {}
+    assert alerts.live_step(memory, hold(5000.0), 0) == "start"
+    pushes = [alerts.live_step(memory, hold(5000.0 + wobble), 60 * (minute + 1))
+              for minute, wobble in enumerate([29, -31, 12, 58, -44, 3, 90, -90])]
+    assert pushes == [None] * 8
+    # A real move goes out at once, and so does the time appearing or going away.
+    assert alerts.live_step(memory, hold(5000.0 + 91), 540) == "update"
+    assert alerts.live_step(memory, hold(5000.0 + 91 + 900), 545) == "update"       # the dryer added time
+    assert alerts.live_step(memory, hold(None), 550) == "update"
+    assert alerts.live_step(memory, hold(None), 555) is None
+    assert alerts.live_step(memory, hold(7000.0), 560) == "update"
+    # Small moves cannot add up unseen: they are measured from what was last sent.
+    assert alerts.live_step(memory, hold(7060.0), 620) is None
+    assert alerts.live_step(memory, hold(7120.0), 680) == "update"
+
+
 def test_a_session_that_begins_while_the_finished_card_lingers_reuses_it():
     """Charging stops and the washer starts a hold five minutes later, or
     the dryer drops out for half a minute: one card throughout, never an
