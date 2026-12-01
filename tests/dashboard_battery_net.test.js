@@ -10,8 +10,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+const read = (file) => fs.readFileSync(path.join(__dirname, '../web', file), 'utf8');
+
 function slice(file, signature, close) {
-  const source = fs.readFileSync(path.join(__dirname, '../web', file), 'utf8');
+  const source = read(file);
   const start = source.indexOf(signature);
   assert.notEqual(start, -1, `${signature} not found in ${file}`);
   const context = vm.createContext({});
@@ -52,4 +54,25 @@ test('Classic: the home share the grid carries is not taken from the battery', (
   // Telemetry without the grid figure (other device types): as before.
   assert.equal(batteryNetW({ input_power_w: 500, output_power_w: 200 }), 300);
   assert.equal(batteryNetW({}), 0);
+});
+
+test('Live: input at the car port counts too', () => {
+  assert.equal(batteryNet(0, 0, 60, 120, 120), 60);
+  assert.equal(batteryNet(300, 1403, 446, 1377, 120), 1377);
+  assert.equal(batteryNet(0, 1403, 446, 957, null), 957);
+});
+
+test('both pages use these calculations and nothing takes home use from input', () => {
+  const live = read('v2.js'), classic = read('app.js');
+  assert.match(live, /const net = batteryNet\(solar, grid, home, num\(t\.input_power_w\), num\(t\.car_input_w\)\);/);
+  assert.doesNotMatch(live, /input_power_w\)[^;\n]*-\s*\(?home/);
+  assert.equal(classic.match(/= batteryNetW\(t\);/g).length, 4);
+  assert.doesNotMatch(classic, /inW\s*-\s*outW/);
+  assert.doesNotMatch(classic, /\(solarW \+ gridW\) - loadW/);
+});
+
+test('Classic: the GRID figure is what is bought from the wall, as on Live', () => {
+  const classic = read('app.js');
+  assert.match(classic, /const gridW\s*=\s*Math\.max\(0, Math\.round\(Number\(t\.grid_w \?\? t\.ac_input_w \?\? 0\)\)\);/);
+  assert.match(read('v2.js'), /grid = num\(t\.grid_w\) \?\? num\(t\.ac_input_w\)/);
 });

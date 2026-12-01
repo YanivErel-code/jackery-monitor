@@ -4853,7 +4853,9 @@ function batteryNetW(t) {
 function renderPowerFlow(t) {
   if (!t) return;
   const solarW = Math.max(0, Math.round(Number(t.solar_input_w ?? 0)));
-  const gridW  = Math.max(0, Math.round(Number(t.ac_input_w    ?? 0)));
+  // What is bought from the wall: on a unit where the grid also carries the
+  // home while charging, more than the battery's own AC input.
+  const gridW  = Math.max(0, Math.round(Number(t.grid_w ?? t.ac_input_w ?? 0)));
   const loadW  = Math.max(0, Math.round(Number(t.output_power_w ?? 0)));
   setFlow('solar', solarW);
   setFlow('grid',  gridW);
