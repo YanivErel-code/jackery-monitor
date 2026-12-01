@@ -396,9 +396,11 @@ def _recent_code_changes() -> list[dict[str, Any]]:
                 "16:34 and 18:28 Pacific has eight. Now a value held or "
                 "revised upward in the same phase keeps countdown evidence "
                 "that is at most 120 s old. Alerts: reserve_risk is sent only "
-                "after the risk has lasted 5 minutes, and any alert is sent "
-                "again only after its condition has been clear for 30 minutes "
-                "(six identical reserve_risk alerts went out that evening)."
+                "after the risk has lasted 5 minutes. Any alert is sent again "
+                "only after its condition has been clear for 30 minutes, or "
+                "has come back and stayed 30 minutes; inverter_trip is the "
+                "exception and reports every trip (six identical reserve_risk "
+                "alerts went out that evening)."
             ),
         },
         {
