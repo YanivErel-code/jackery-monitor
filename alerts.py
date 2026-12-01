@@ -346,6 +346,10 @@ LIVE_REFRESH_S = 10 * 60
 LIVE_LINGER_S = 15 * 60          # how long a finished card stays on the lock screen
 LIVE_POWER_STEP_W = 50.0
 LIVE_POWER_MIN_GAP_S = 120
+# A laundry hold's end time is the appliance reading's time plus whole
+# minutes, so it wobbles by seconds from one reading to the next. Moving
+# less than this is the same end time; the periodic refresh keeps it honest.
+LIVE_UNTIL_STEP_S = 90.0
 # Solar swings with every cloud and its card is up all day, so its power
 # readings are pushed less often to spare the phone's battery.
 LIVE_SOLAR_POWER_MIN_GAP_S = 300
@@ -419,13 +423,21 @@ def _power_moved(before: Any, after: Any) -> bool:
     return abs(after - before) >= max(LIVE_POWER_STEP_W, 0.1 * before)
 
 
+def _until_moved(before: Any, after: Any) -> bool:
+    """An end time appeared, went away, or really moved."""
+    before, after = _num(before), _num(after)
+    if before is None or after is None:
+        return (before is None) != (after is None)
+    return abs(after - before) > LIVE_UNTIL_STEP_S
+
+
 def live_step(memory: dict[str, Any], content: dict[str, Any] | None, now: float) -> str | None:
     """Update `memory` in place and say what to do: "start", "update",
     "finish", "resume", "rotate", "end" or nothing. The card draws the power flowing
     between solar, grid, battery and home, so a real change in any of them
-    is pushed (at most every two minutes), as is a change of level, status
-    or end time (at once); readings that only wobble wait for the periodic
-    refresh.
+    is pushed (at most every two minutes), as is a change of level, status,
+    colour or end time (at once); readings that only wobble, and an end
+    time that moved by seconds, wait for the periodic refresh.
 
     When charging stops the card is not ended: it shows the final state
     ("finish") and is ended only after LIVE_LINGER_S. If charging or a hold
@@ -462,7 +474,10 @@ def live_step(memory: dict[str, Any], content: dict[str, Any] | None, now: float
         memory.update(content=content, pushed_ts=now, started_ts=now, card_ts=now)
         return "start"
     since = now - memory.get("pushed_ts", 0)
-    changed = any(previous.get(k) != content.get(k) for k in ("socPct", "state", "title", "untilTs"))
+    # The tone is the card's colour: a hold turning from orange to red says
+    # the reserve is now at risk, with the same status and wording.
+    changed = (any(previous.get(k) != content.get(k) for k in ("socPct", "state", "title", "tone"))
+               or _until_moved(previous.get("untilTs"), content.get("untilTs")))
     # Every push wakes the phone, so power changes are spaced out to spare its battery.
     gap = LIVE_SOLAR_POWER_MIN_GAP_S if content.get("state") == "solar" else LIVE_POWER_MIN_GAP_S
     flow = (since >= gap

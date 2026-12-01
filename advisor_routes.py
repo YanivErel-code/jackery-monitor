@@ -383,6 +383,26 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-01T05:00:00+00:00",
+            "subsystem": "forecast_health",
+            "summary": (
+                "FORECAST HEALTH: GRID CREDIT. The daily forecast-error "
+                "figures (error_day_points, error_next_points, model_points) "
+                "remove what grid charging did before comparing. For any "
+                "hour with more than 50 Wh of AC input the whole hour of "
+                "home use was credited to the grid; it is now only the home "
+                "use the grid carried in the charging minutes (grid_wh - "
+                "ac_input_wh on the hourly row). On a unit whose AC input "
+                "includes the home nothing is added, which understates the "
+                "grid's help there by about a fifth of the home use while "
+                "charging; the figures are approximate either way (standby "
+                "draw during charging is not credited). On 20-26 Nov the old rule moved "
+                "the next-morning error by +1 to +5 points a day, making a "
+                "forecast that ran low look less low. Figures computed "
+                "before this change are not comparable with later ones."
+            ),
+        },
+        {
             "ts_iso": "2026-12-01T03:30:00+00:00",
             "subsystem": "lg_interlock/alerts",
             "summary": (

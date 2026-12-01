@@ -738,6 +738,33 @@ async def test_a_live_activity_that_could_not_start_is_tried_again(client, app, 
     assert len(starts) == 2
 
 
+async def test_a_card_update_that_did_not_reach_the_phone_is_sent_again(client, app, monkeypatch):
+    """The dryer adds fifteen minutes and that one push is lost. The card
+    would otherwise show the old time until the ten-minute refresh."""
+    sent = []
+
+    async def live_start(content, **kwargs):
+        return None
+
+    async def live_update(content, **kwargs):
+        sent.append(content["untilTs"])
+        return "Could not reach Apple: ConnectError" if len(sent) == 1 else None
+
+    monkeypatch.setattr(app.apns, "live_start", live_start)
+    monkeypatch.setattr(app.apns, "live_update", live_update)
+    monkeypatch.setattr(app.apns, "is_configured", lambda: True)
+    monkeypatch.setattr(app, "_alerts_state", None)
+    summary = _quiet_summary("hold", 50)
+    monkeypatch.setattr(app, "api_app_summary", lambda: summary)
+    app.alerts.set_config({"enabled": True})
+    await app._alerts_tick(now=0)
+    summary["until_ts"] = 9900.0                              # the appliance added time
+    await app._alerts_tick(now=60)                            # lost on the way
+    await app._alerts_tick(now=120)                           # sent again
+    await app._alerts_tick(now=180)                           # and then left alone
+    assert sent == [9900.0, 9900.0]
+
+
 def test_alert_facts_come_from_the_live_status(client, app):
     facts = app._alert_facts(app.api_app_summary())
     assert set(facts) == {"soc_pct", "headline", "connection", "laundry", "watchdog", "backup_last_run",
