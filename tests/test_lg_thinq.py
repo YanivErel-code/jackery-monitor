@@ -181,6 +181,22 @@ async def test_an_upward_revision_keeps_recent_countdown_evidence_but_never_crea
         (1544, "COOLING", 38, True),    # adds time a minute after the last tick
         (1575, "COOLING", 38, True),
         (1606, "COOLING", 37, True),
+        # Adding time is not a sign of life: a number that then stops is
+        # distrusted two minutes after it last went down, not after it went up.
+        (1636, "COOLING", 37, True),
+        (1666, "COOLING", 47, True),
+        (1696, "COOLING", 47, True),
+        (1726, "COOLING", 47, True),
+        (1756, "COOLING", 47, False),
+        (1786, "COOLING", 46, True),
+        # Paused on the minute and time added: trusted for the same two
+        # minutes at most. The appliance blocks charging throughout.
+        (1816, "PAUSE", 45, True),
+        (1846, "PAUSE", 55, True),
+        (1876, "PAUSE", 55, True),
+        (1906, "PAUSE", 55, True),
+        (1936, "PAUSE", 55, True),
+        (1966, "PAUSE", 55, False),
     ]
     for observed_at, phase, minutes, available in observations:
         clock[0] = observed_at

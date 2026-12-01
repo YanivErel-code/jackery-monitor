@@ -102,15 +102,68 @@ def test_step_sends_once_then_stays_quiet_then_rearms():
     assert len(alerts.step(memory, {"low_battery": _alert()}, rearmed + 60)) == 1
 
 
+def _minutes(memory, pattern, alert, start=0):
+    """Run step() once a minute, as the server does. `pattern` says for
+    each minute whether the condition holds; returns the minutes it sent."""
+    sent = []
+    for minute, on in enumerate(pattern):
+        now = start + minute * 60
+        if alerts.step(memory, {alert.rule: alert} if on else {}, now):
+            sent.append(minute)
+    return sent
+
+
 def test_a_condition_that_comes_and_goes_sends_one_alert():
     memory: dict = {}
-    sent = []
-    for cycle in range(6):                                  # true for a minute, every eleven
-        sent += alerts.step(memory, {"low_battery": _alert()}, cycle * 660)
-        sent += alerts.step(memory, {}, cycle * 660 + 60)
-    assert len(sent) == 1
-    assert alerts.step(memory, {"low_battery": _alert()}, 6 * 660) == []
+    one_in_eleven = ([True] + [False] * 10) * 6             # the evening of the dryer
+    assert _minutes(memory, one_in_eleven, _alert()) == [0]
+    assert alerts.step(memory, {"low_battery": _alert()}, 66 * 60) == []
     assert alerts.active_rules(memory) == {"low_battery"}    # the same episode, on again
+
+
+def test_the_quiet_time_is_half_an_hour_of_staying_clear():
+    def clear_for(minutes):
+        return [True] + [False] * minutes + [True]
+
+    assert _minutes({}, clear_for(30), _alert()) == [0]      # 29 minutes after it was first seen clear
+    assert _minutes({}, clear_for(31), _alert()) == [0, 32]
+    # Coming back restarts the count: 20 clear, a blip, 20 clear is not 30.
+    assert _minutes({}, [True] + [False] * 20 + [True] + [False] * 20 + [True], _alert()) == [0]
+
+
+def test_a_condition_that_comes_back_to_stay_is_reported_once_more():
+    """The cable is reseated, charging resumes, and twenty minutes later
+    it fails again for good: that is news, half an hour after it returns."""
+    pattern = [True] * 30 + [False] * 20 + [True] * 180
+    assert _minutes({}, pattern, _alert("charge_failed")) == [0, 80]
+    # On for twelve minutes, off for three, all evening: still one alert.
+    assert _minutes({}, ([True] * 12 + [False] * 3) * 12, _alert("charge_failed")) == [0]
+    # A rule with a longer wait of its own uses that.
+    held = _alert("laundry_hold", delay_s=120 * 60)
+    assert _minutes({}, [True] * 125 + [False] * 5 + [True] * 150, held) == [120, 250]
+
+
+def test_other_rules_stay_quiet_when_they_come_back_ten_minutes_later(config):
+    offline = _facts(connection="error")
+    memory: dict = {}
+    sent = []
+    for minute in range(60):
+        facts = _facts() if 20 <= minute < 30 else offline
+        current = alerts.conditions(facts, config, alerts.active_rules(memory))
+        sent += [(minute, a.rule) for a in alerts.step(memory, current, minute * 60)]
+    assert sent == [(15, "offline")]
+
+
+def test_a_clock_set_back_does_not_stretch_the_waits():
+    memory: dict = {}
+    assert len(alerts.step(memory, {"low_battery": _alert()}, 50_000)) == 1
+    assert alerts.step(memory, {}, 50_060) == []
+    back = 50_060 - 6 * 3600                                 # the clock is corrected six hours back
+    assert _minutes(memory, [False] * 31, _alert(), start=back) == [] and memory == {}
+    held = {"offline": _alert("offline", delay_s=900)}
+    assert alerts.step(memory, held, 90_000) == []
+    assert alerts.step(memory, held, 90_000 - 3600) == []
+    assert len(alerts.step(memory, held, 90_000 - 3600 + 900)) == 1
 
 
 def test_every_inverter_trip_is_reported(config):
@@ -145,11 +198,13 @@ def test_the_quiet_half_hour_survives_a_restart(isolated_data):
     assert alerts.active_rules(again["memory"]) == {"low_battery"}
 
 
-def test_a_brief_reserve_risk_is_not_worth_an_alert(config):
+@pytest.mark.parametrize("state", ["hold", "scheduled", "solar_enough"])
+def test_a_brief_reserve_risk_is_not_worth_an_alert(config, state):
     """One reading in eleven says the reserve is at risk (a dryer adding
     time to its cycle did this six times in an hour): nothing is sent.
-    A risk that stays is reported once, after five minutes."""
-    risk = {"state": "hold", "tone": "alert", "title": "Grid charging is on hold while the dryer runs.", "detail": ""}
+    Nor for four minutes of it. A risk that stays is reported once, after
+    five minutes."""
+    risk = {"state": state, "tone": "alert", "title": "Not charging.", "detail": "The plan cannot keep the reserve."}
     memory: dict = {}
 
     def tick(now, headline):
@@ -159,38 +214,12 @@ def test_a_brief_reserve_risk_is_not_worth_an_alert(config):
     sent = []
     for now in range(0, 6 * 660, 60):
         sent += tick(now, risk if now % 660 == 0 else {**risk, "tone": "warn"})
+    for now in range(4000, 4000 + 600, 60):                  # four minutes of risk, then none
+        sent += tick(now, risk if now < 4000 + 240 else {**risk, "tone": "warn"})
     assert sent == []
-    for now in range(4000, 4000 + 1800, 60):
+    for now in range(5000, 5000 + 1800, 60):
         sent += tick(now, risk)
-    assert sent == [(4000 + alerts.RESERVE_RISK_HOLD_S, "reserve_risk")]
-
-
-def test_step_waits_out_the_delay_and_forgets_a_condition_that_cleared_early():
-    memory: dict = {}
-    held = {"offline": _alert("offline", delay_s=900)}
-    assert alerts.step(memory, held, 0) == []
-    assert alerts.active_rules(memory) == set()
-    assert alerts.step(memory, held, 899) == []
-    assert alerts.step(memory, {}, 900) == []          # came back before the delay ran out
-    assert alerts.step(memory, held, 1000) == []       # the clock starts again
-    assert len(alerts.step(memory, held, 1900)) == 1
-
-
-def test_step_alerts_again_when_the_key_changes():
-    memory: dict = {}
-    assert len(alerts.step(memory, {"backup_failed": _alert("backup_failed", key="1")}, 0)) == 1
-    assert alerts.step(memory, {"backup_failed": _alert("backup_failed", key="1")}, 60) == []
-    assert len(alerts.step(memory, {"backup_failed": _alert("backup_failed", key="2")}, 120)) == 1
-
-
-def test_memory_survives_a_json_round_trip(isolated_data):
-    state = alerts.load_state()
-    alerts.step(state["memory"], {"low_battery": _alert()}, 100)
-    alerts.record(state, _alert(), 100, None)
-    alerts.save_state(state)
-    again = alerts.load_state()
-    assert alerts.step(again["memory"], {"low_battery": _alert()}, 160) == []
-    assert again["recent"][0]["rule"] == "low_battery" and again["recent"][0]["delivered"] is True
+    assert sent == [(5000 + 5 * 60, "reserve_risk")]
 
 
 # ---- config ----

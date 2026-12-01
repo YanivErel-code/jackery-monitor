@@ -7,8 +7,9 @@ lock-screen Live Activity should show. Delivery is apns.py's job.
   the alerts to send: one when a condition starts (after its delay, if it
   has one), none while it stays true, and it re-arms once the condition
   has stayed clear for half an hour, so one that comes and goes sends a
-  single alert (an inverter trip re-arms at once: each one is reported).
-  Pure; the caller persists the memory.
+  single alert. One that comes back sooner and stays half an hour is
+  reported once more. An inverter trip re-arms at once: each one is
+  reported. Pure; the caller persists the memory.
 * `live_content()` and `live_step()` do the same for the Live Activity:
   what it shows, and whether to start, update or end it.
 * `widget_step()` decides when the phone's widgets are worth refreshing.
@@ -45,7 +46,8 @@ LOW_BATTERY_CLEAR_MARGIN_PCT = 5.0
 # worth a notification; the risk itself is hours ahead.
 RESERVE_RISK_HOLD_S = 5 * 60
 # After an alert is sent, its condition must stay clear this long before
-# the same alert can be sent again.
+# the same alert can be sent again; one that comes back sooner is reported
+# again only once it has stayed this long.
 REARM_AFTER_CLEAR_S = 30 * 60
 # Except these, where each occurrence is an event of its own: the AC output
 # only reads as recovered once power is really back, so a second trip is a
@@ -276,23 +278,39 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
 
 
 def step(memory: dict[str, dict], current: dict[str, Alert], now: float) -> list[Alert]:
-    """Update `memory` in place and return the alerts to send now."""
+    """Update `memory` in place and return the alerts to send now.
+
+    An alert is sent when its condition has held for its delay. After
+    that the same alert is sent again only if the condition stays clear
+    for REARM_AFTER_CLEAR_S and then comes back, or comes back sooner and
+    stays that long: a fix that did not last is worth saying, a condition
+    that flickers is not."""
     to_send: list[Alert] = []
+    for entry in memory.values():
+        for stamp in ("since", "cleared_at", "returned_at"):
+            if entry.get(stamp, now) > now:
+                entry[stamp] = now      # the clock was set back: do not wait it out
     for name in list(memory):
         if name in current:
             continue
         entry = memory[name]
-        if entry.get("sent_key") is None:
-            del memory[name]            # never sent: its wait starts again
-        elif name in REARM_AT_ONCE or now - entry.setdefault("cleared_at", now) >= REARM_AFTER_CLEAR_S:
+        if entry.get("sent_key") is None or name in REARM_AT_ONCE:
+            del memory[name]            # never sent, or every occurrence counts: start afresh
+            continue
+        entry.pop("returned_at", None)
+        if now - entry.setdefault("cleared_at", now) >= REARM_AFTER_CLEAR_S:
             del memory[name]            # clear for long enough: re-arm
     for name, alert in current.items():
         entry = memory.setdefault(name, {"since": now, "sent_key": None})
-        entry.pop("cleared_at", None)   # back before it re-armed: the same episode
-        if entry["sent_key"] == alert.key:
-            continue
-        if now - entry["since"] >= alert.delay_s:
-            entry["sent_key"] = alert.key
+        if entry.pop("cleared_at", None) is not None:
+            entry["returned_at"] = now  # back before it re-armed
+        if entry["sent_key"] != alert.key:
+            if now - entry["since"] >= alert.delay_s:
+                entry["sent_key"] = alert.key
+                entry.pop("returned_at", None)
+                to_send.append(alert)
+        elif now - entry.get("returned_at", now) >= max(REARM_AFTER_CLEAR_S, alert.delay_s):
+            del entry["returned_at"]    # back to stay: say so once
             to_send.append(alert)
     return to_send
 
