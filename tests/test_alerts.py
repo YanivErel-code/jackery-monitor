@@ -95,8 +95,59 @@ def test_step_sends_once_then_stays_quiet_then_rearms():
     assert [a.rule for a in alerts.step(memory, {"low_battery": _alert()}, 100)] == ["low_battery"]
     assert alerts.step(memory, {"low_battery": _alert()}, 160) == []
     assert alerts.active_rules(memory) == {"low_battery"}
-    assert alerts.step(memory, {}, 220) == [] and memory == {}
-    assert len(alerts.step(memory, {"low_battery": _alert()}, 280)) == 1
+    assert alerts.step(memory, {}, 220) == [] and alerts.active_rules(memory) == set()
+    rearmed = 220 + alerts.REARM_AFTER_CLEAR_S
+    assert alerts.step(memory, {}, rearmed - 1) == [] and memory     # still inside the quiet half hour
+    assert alerts.step(memory, {}, rearmed) == [] and memory == {}
+    assert len(alerts.step(memory, {"low_battery": _alert()}, rearmed + 60)) == 1
+
+
+def test_a_condition_that_comes_and_goes_sends_one_alert():
+    memory: dict = {}
+    sent = []
+    for cycle in range(6):                                  # true for a minute, every eleven
+        sent += alerts.step(memory, {"low_battery": _alert()}, cycle * 660)
+        sent += alerts.step(memory, {}, cycle * 660 + 60)
+    assert len(sent) == 1
+    assert alerts.step(memory, {"low_battery": _alert()}, 6 * 660) == []
+    assert alerts.active_rules(memory) == {"low_battery"}    # the same episode, on again
+
+
+def test_a_new_key_alerts_even_inside_the_quiet_half_hour():
+    memory: dict = {}
+    assert len(alerts.step(memory, {"backup_failed": _alert("backup_failed", key="1")}, 0)) == 1
+    assert alerts.step(memory, {}, 60) == []
+    assert len(alerts.step(memory, {"backup_failed": _alert("backup_failed", key="2")}, 120)) == 1
+
+
+def test_the_quiet_half_hour_survives_a_restart(isolated_data):
+    state = alerts.load_state()
+    alerts.step(state["memory"], {"low_battery": _alert()}, 100)
+    alerts.step(state["memory"], {}, 160)
+    alerts.save_state(state)
+    again = alerts.load_state()
+    assert alerts.step(again["memory"], {"low_battery": _alert()}, 220) == []
+    assert alerts.active_rules(again["memory"]) == {"low_battery"}
+
+
+def test_a_brief_reserve_risk_is_not_worth_an_alert(config):
+    """One reading in eleven says the reserve is at risk (a dryer adding
+    time to its cycle did this six times in an hour): nothing is sent.
+    A risk that stays is reported once, after five minutes."""
+    risk = {"state": "hold", "tone": "alert", "title": "Grid charging is on hold while the dryer runs.", "detail": ""}
+    memory: dict = {}
+
+    def tick(now, headline):
+        current = alerts.conditions(_facts(headline=headline), config, alerts.active_rules(memory))
+        return [(now, alert.rule) for alert in alerts.step(memory, current, now)]
+
+    sent = []
+    for now in range(0, 6 * 660, 60):
+        sent += tick(now, risk if now % 660 == 0 else {**risk, "tone": "warn"})
+    assert sent == []
+    for now in range(4000, 4000 + 1800, 60):
+        sent += tick(now, risk)
+    assert sent == [(4000 + alerts.RESERVE_RISK_HOLD_S, "reserve_risk")]
 
 
 def test_step_waits_out_the_delay_and_forgets_a_condition_that_cleared_early():

@@ -223,15 +223,16 @@ def _countdown_progress(previous: dict, current: dict, now: float) -> dict[str, 
             continue
         if remaining < previous_remaining:
             progress[component_path] = now
-        elif (
-            remaining == previous_remaining
-            and previous_component.get("states") == component.get("states")
-            and _recent_timestamp(
-                previous.get("countdown_progress", {}).get(component_path),
-                now,
-                MAX_TIMER_PROGRESS_AGE,
-            )
+        elif previous_component.get("states") == component.get("states") and _recent_timestamp(
+            previous.get("countdown_progress", {}).get(component_path),
+            now,
+            MAX_TIMER_PROGRESS_AGE,
         ):
+            # Held, or revised upward by the appliance in the same phase (a
+            # dryer adding time to its cycle): the countdown was seen
+            # running moments ago, so that evidence stands until it is too
+            # old. Dropping it on every upward revision left one reading in
+            # each with no finish time at all.
             progress[component_path] = previous["countdown_progress"][component_path]
     return progress
 

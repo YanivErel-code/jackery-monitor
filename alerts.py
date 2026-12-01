@@ -6,7 +6,8 @@ lock-screen Live Activity should show. Delivery is apns.py's job.
 * `step()` compares that with what was true last time and returns only
   the alerts to send: one when a condition starts (after its delay, if it
   has one), none while it stays true, and it re-arms once the condition
-  clears. Pure; the caller persists the memory.
+  has stayed clear for half an hour, so one that comes and goes sends a
+  single alert. Pure; the caller persists the memory.
 * `live_content()` and `live_step()` do the same for the Live Activity:
   what it shows, and whether to start, update or end it.
 * `widget_step()` decides when the phone's widgets are worth refreshing.
@@ -37,6 +38,14 @@ def _state_file() -> str:
 
 RECENT_LIMIT = 50
 LOW_BATTERY_CLEAR_MARGIN_PCT = 5.0
+# The plan is rebuilt every half minute, and one reading with no finish
+# time for the laundry plans no grid charging all night. A plan that cannot
+# keep the reserve must stay that way this long before it is worth a
+# notification; the risk itself is hours ahead.
+RESERVE_RISK_HOLD_S = 5 * 60
+# After an alert is sent, its condition must stay clear this long before
+# the same alert can be sent again.
+REARM_AFTER_CLEAR_S = 30 * 60
 
 # name -> (label shown in Settings, defaults). A rule's numeric option, if
 # it has one, is listed with its allowed range in OPTION_RANGES.
@@ -218,7 +227,7 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
     if on("reserve_risk") and tone == "alert" and state != "not_charging":
         found["reserve_risk"] = Alert(
             "reserve_risk", "Battery heading below the reserve", f"{title} {detail}".strip(),
-            priority="high", page="charging")
+            priority="high", page="charging", delay_s=RESERVE_RISK_HOLD_S)
 
     watchdog = facts.get("watchdog") or {}
     if on("inverter_trip") and (watchdog.get("hw_trip_active") or watchdog.get("error_message")):
@@ -265,10 +274,16 @@ def step(memory: dict[str, dict], current: dict[str, Alert], now: float) -> list
     """Update `memory` in place and return the alerts to send now."""
     to_send: list[Alert] = []
     for name in list(memory):
-        if name not in current:
-            del memory[name]            # condition cleared: re-arm
+        if name in current:
+            continue
+        entry = memory[name]
+        if entry.get("sent_key") is None:
+            del memory[name]            # never sent: its wait starts again
+        elif now - entry.setdefault("cleared_at", now) >= REARM_AFTER_CLEAR_S:
+            del memory[name]            # clear for long enough: re-arm
     for name, alert in current.items():
         entry = memory.setdefault(name, {"since": now, "sent_key": None})
+        entry.pop("cleared_at", None)   # back before it re-armed: the same episode
         if entry["sent_key"] == alert.key:
             continue
         if now - entry["since"] >= alert.delay_s:
@@ -278,7 +293,9 @@ def step(memory: dict[str, dict], current: dict[str, Alert], now: float) -> list
 
 
 def active_rules(memory: dict[str, dict]) -> set[str]:
-    return {name for name, entry in memory.items() if entry.get("sent_key") is not None}
+    """Rules whose alert has been sent and whose condition still holds."""
+    return {name for name, entry in memory.items()
+            if entry.get("sent_key") is not None and "cleared_at" not in entry}
 
 
 def undelivered(memory: dict[str, dict], alert: Alert) -> None:

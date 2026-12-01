@@ -107,7 +107,7 @@ async def test_phase_agnostic_countdown_evidence_expires_and_recalculates(lg, mo
         (1060, "PHASE_A", 19, True),
         (1090, "PHASE_B", 19, False),
         (1120, "PHASE_B", 18, True),
-        (1150, "PHASE_B", 24, False),
+        (1150, "PHASE_B", 24, True),   # revised upward: it was counting 30 s ago
         (1180, "PHASE_B", 23, True),
         (1210, "PHASE_B", 23, True),
         (1240, "PHASE_B", 23, True),
@@ -142,6 +142,48 @@ async def test_phase_agnostic_countdown_evidence_expires_and_recalculates(lg, mo
         else:
             assert context["expected_finish_ts"] is None
             assert context["charge_not_before_ts"] is None
+
+
+async def test_an_upward_revision_keeps_recent_countdown_evidence_but_never_creates_it(
+    lg, monkeypatch
+):
+    """A dryer that keeps adding time to its cycle (6 minutes left, then 16)
+    still has a finish time on the reading where the number goes up."""
+    clock = [1000]
+    monkeypatch.setattr(lg.time, "time", lambda: clock[0])
+    lg.save_credentials("thinqpat_" + "upward-revision-test" * 3, "US")
+    api = AsyncMock()
+    api.async_get_device_list.return_value = [{"deviceId": "dryer", "deviceInfo": {"alias": "Dryer"}}]
+    monkeypatch.setattr(lg, "make_api", lambda *args: api)
+    config = {"lg_interlock_enabled": True, "lg_device_ids": ["dryer"]}
+    observations = [
+        (1000, "RUNNING", 8, False),    # nothing seen counting down yet
+        (1030, "RUNNING", 16, False),   # going up is not evidence by itself
+        (1060, "RUNNING", 15, True),
+        (1090, "RUNNING", 6, True),
+        (1120, "RUNNING", 16, True),    # the dryer adds time
+        (1150, "RUNNING", 15, True),
+        (1180, "COOLING", 25, False),   # a new phase has to be seen counting first
+        (1210, "COOLING", 24, True),
+        (1240, "COOLING", 24, True),
+        (1270, "COOLING", 24, True),
+        (1300, "COOLING", 24, True),
+        (1330, "COOLING", 24, True),
+        (1360, "COOLING", 24, False),   # stuck for more than two minutes
+        (1390, "COOLING", 30, False),   # and going up does not bring it back
+        (1420, "COOLING", 29, True),
+    ]
+    for observed_at, phase, minutes, available in observations:
+        clock[0] = observed_at
+        api.async_get_device_status.return_value = {
+            "runState": {"currentState": phase},
+            "timer": {"remainHour": 0, "remainMinute": minutes},
+        }
+        await lg.monitor.refresh()
+        context = lg.planning_context(config, now_ts=observed_at)
+        assert context["blocked_now"]                       # the interlock itself never lets go
+        assert context["timing_uncertain"] is (not available), (observed_at, phase, minutes)
+        assert context["expected_finish_ts"] == (observed_at + minutes * 60 if available else None)
 
 
 @pytest.mark.parametrize("progress_at", [0, None, True, float("nan"), 1001, 879])
@@ -185,7 +227,7 @@ async def test_each_powered_compartment_needs_its_own_countdown_progress(lg, mon
         (1180, 18, 5, True),
         (1210, 18, 4, False),
         (1240, 17, 3, True),
-        (1270, 16, 8, False),
+        (1270, 16, 8, True),    # lower revised upward: it was counting 30 s ago
         (1300, 15, 7, True),
     ]:
         clock[0] = observed_at
