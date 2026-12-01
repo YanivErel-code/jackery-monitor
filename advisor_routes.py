@@ -383,6 +383,27 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-01T03:30:00+00:00",
+            "subsystem": "lg_interlock/alerts",
+            "summary": (
+                "LAUNDRY COUNTDOWN REVISED UPWARD. Before this, every time an "
+                "appliance raised its remaining time (a dryer extending its "
+                "cycle, 6 -> 16 min) lg_protection.timing_uncertain was true "
+                "for one decision, and that decision's schedule_projection "
+                "shows no charging until sunrise (plan_feasible false, "
+                "scheduled_min_soc_pct near zero). Those single-decision flips "
+                "are artefacts, not real reserve risks; 2026-11-30 between "
+                "16:34 and 18:28 Pacific has eight. Now a value held or "
+                "revised upward in the same phase keeps countdown evidence "
+                "that is at most 120 s old. Alerts: reserve_risk is sent only "
+                "after the risk has lasted 5 minutes. Any alert is sent again "
+                "only after its condition has been clear for 30 minutes, or "
+                "has come back and stayed 30 minutes; inverter_trip is the "
+                "exception and reports every trip (six identical reserve_risk "
+                "alerts went out that evening)."
+            ),
+        },
+        {
             "ts_iso": "2026-11-30T00:00:00+00:00",
             "subsystem": "forecaster",
             "summary": (
