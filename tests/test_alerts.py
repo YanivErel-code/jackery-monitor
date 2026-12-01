@@ -113,6 +113,21 @@ def test_a_condition_that_comes_and_goes_sends_one_alert():
     assert alerts.active_rules(memory) == {"low_battery"}    # the same episode, on again
 
 
+def test_every_inverter_trip_is_reported(config):
+    """The AC output going off again ten minutes after it came back is a
+    second outage, not the same alert."""
+    tripped = _facts(watchdog={"hw_trip_active": True, "error_message": None})
+    memory: dict = {}
+
+    def tick(now, facts):
+        return [a.rule for a in alerts.step(memory, alerts.conditions(facts, config, alerts.active_rules(memory)), now)]
+
+    assert tick(0, tripped) == ["inverter_trip"]
+    assert tick(60, tripped) == []
+    assert tick(120, _facts()) == [] and memory == {}
+    assert tick(720, tripped) == ["inverter_trip"]
+
+
 def test_a_new_key_alerts_even_inside_the_quiet_half_hour():
     memory: dict = {}
     assert len(alerts.step(memory, {"backup_failed": _alert("backup_failed", key="1")}, 0)) == 1

@@ -172,6 +172,15 @@ async def test_an_upward_revision_keeps_recent_countdown_evidence_but_never_crea
         (1360, "COOLING", 24, False),   # stuck for more than two minutes
         (1390, "COOLING", 30, False),   # and going up does not bring it back
         (1420, "COOLING", 29, True),
+        # The rhythm of a real evening: a reading every 31 s, the number
+        # changing once a minute, so the tick after the jump comes two
+        # minutes after the tick before it.
+        (1451, "COOLING", 29, True),
+        (1482, "COOLING", 28, True),
+        (1513, "COOLING", 28, True),
+        (1544, "COOLING", 38, True),    # adds time a minute after the last tick
+        (1575, "COOLING", 38, True),
+        (1606, "COOLING", 37, True),
     ]
     for observed_at, phase, minutes, available in observations:
         clock[0] = observed_at
