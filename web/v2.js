@@ -155,8 +155,11 @@
   // shown, so the three always add up. While the grid charges this unit it
   // also carries the home, and the Grid figure includes that share; taking
   // the home's use from the battery's own input counted it twice.
-  function batteryNet(solar, grid, home, input) {
-    const inflow = solar == null && grid == null ? (input ?? 0) : Math.round(solar ?? 0) + Math.round(grid ?? 0);
+  // (The unit's car port, when something is plugged into it, is a third
+  // way in that the picture does not draw.)
+  function batteryNet(solar, grid, home, input, car) {
+    const inflow = solar == null && grid == null ? (input ?? 0)
+      : Math.round(solar ?? 0) + Math.round(grid ?? 0) + Math.round(car ?? 0);
     return inflow - Math.round(home ?? 0);
   }
 
@@ -203,7 +206,7 @@
       : [(today.solar_wh / 1000).toFixed(2), el('i', { text: 'kWh' })]));
     $('solar-saved').textContent = num(saved.solar_value) == null ? '' : 'worth ' + usd(saved.solar_value) + ' at grid rates';
     $('home-kwh').textContent = kwh(today.output_wh);
-    const net = batteryNet(solar, grid, home, num(t.input_power_w));
+    const net = batteryNet(solar, grid, home, num(t.input_power_w), num(t.car_input_w));
     const filling = net > 20, draining = net < -20;
     $('now-net').classList.toggle('filling', filling);
     $('now-net-text').textContent = filling ? 'Battery filling' : draining ? 'Battery draining' : 'Battery holding steady';

@@ -351,3 +351,23 @@ def test_view_history_is_cached(server_state, monkeypatch):
     server_state.serialize_status(view_device_id="id-B")
     server_state.serialize_status(view_device_id="id-B")
     assert calls["live_chart_hydrates"] == 1
+
+
+def test_live_status_reports_what_is_bought_from_the_wall(server_state, monkeypatch):
+    """On a unit where the grid carries the home while it charges, the AC
+    input reading is the battery's share only. The dashboards work out the
+    battery's gain from `grid_w`, so it has to be on the live status."""
+    import smart_charge
+
+    charging = {"battery_percent": 31, "input_power_w": 957, "ac_input_w": 957,
+                "solar_input_w": 0, "output_power_w": 446}
+    server_state.state.last_status = charging
+    monkeypatch.setattr(smart_charge, "get_config",
+                        lambda sn=None: {"ac_input_excludes_load": sn == "SN-A"})
+    assert server_state.serialize_status()["telemetry"]["grid_w"] == 1403
+    assert server_state._grid_w(charging, "SN-B") == 957          # a unit without that setting
+    # Grid off: nothing is bought, whatever the home draws.
+    idle = {**charging, "input_power_w": 0, "ac_input_w": 0}
+    assert server_state._grid_w(idle, "SN-A") == 0
+    assert server_state._grid_w({**idle, "ac_input_w": None}, "SN-A") is None
+
