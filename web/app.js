@@ -4530,9 +4530,7 @@ function applyStatus(s) {
   // right one based on net power flow. If neither is meaningful and the unit
   // is barely doing anything, show "Idle". As a last resort, synthesise an
   // ETA from SOC and net W.
-  const inW   = Number(t.input_power_w  ?? 0);
-  const outW  = Number(t.output_power_w ?? 0);
-  const netW  = inW - outW;                      // + charging, - discharging
+  const netW  = batteryNetW(t);                  // + charging, - discharging
   // Use system SOC (capacity-weighted across main + packs) when present —
   // matches what the user sees on the SOC card. Fall back to main pack
   // for legacy / single-unit devices.
@@ -4576,9 +4574,7 @@ function applyStatus(s) {
   // glow + bar color via CSS classes.
   const batCard = $('battery-card');
   if (batCard) {
-    const inW = Number(t.input_power_w ?? 0);
-    const outW = Number(t.output_power_w ?? 0);
-    const net = inW - outW;
+    const net = batteryNetW(t);
     batCard.classList.toggle('charging',    net >  25);
     batCard.classList.toggle('discharging', net < -25);
     batCard.classList.toggle('low',         (t.battery_percent ?? 100) <= 20);
@@ -4843,6 +4839,17 @@ const refreshSolarChargeButton = solarChargeToggle.refresh;
 // Threshold — anything below ~5W is inverter rounding noise, not flow.
 const FLOW_IDLE_W = 5;
 
+// Net power into (+) or out of (-) the battery. While the grid charges a
+// unit that passes grid power straight to the home, the server's grid_w is
+// the AC input plus the home's share, and that share never touches the
+// battery: taking the home's use from the battery's own input counted it
+// twice.
+function batteryNetW(t) {
+  const carried = t.grid_w != null && t.ac_input_w != null
+    ? Number(t.grid_w) - Number(t.ac_input_w) : 0;
+  return Number(t.input_power_w ?? 0) + carried - Number(t.output_power_w ?? 0);
+}
+
 function renderPowerFlow(t) {
   if (!t) return;
   const solarW = Math.max(0, Math.round(Number(t.solar_input_w ?? 0)));
@@ -4856,7 +4863,7 @@ function renderPowerFlow(t) {
   // Charging when sources outpace load, discharging the other way.
   const batteryNode = $('flow-node-battery');
   if (batteryNode) {
-    const net = (solarW + gridW) - loadW;
+    const net = batteryNetW(t);
     batteryNode.classList.toggle('charging',    net >  25);
     batteryNode.classList.toggle('discharging', net < -25);
   }
@@ -4904,9 +4911,7 @@ function renderPowerFlow(t) {
     // synthesize from current SOC + net W + system capacity. Without
     // this the flow-timer permanently rendered "—" on rigs that
     // basically never trigger Jackery's own ETA computation.
-    const inW = Number(t.input_power_w  ?? 0);
-    const outW = Number(t.output_power_w ?? 0);
-    const netW = inW - outW;
+    const netW = batteryNetW(t);
     const soc = Number(t.system_soc_pct ?? t.battery_percent ?? 0);
     const capacityWh = Number(t.capacity_wh ?? 5040);
     const synthFull  = netW >  25
