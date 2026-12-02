@@ -144,6 +144,9 @@ def test_peak_charging_names_the_reserve_only_when_it_is_at_stake_before_the_che
     later = _peak_headline([(22, 30.0), (23, 27.0), (24, 24.0), (28, 12.0), (29, 9.0)],
                            predicted_sunrise_soc_pct=5.0)
     assert later["title"] == "Charging now at the $0.41 rate to reach 50% by sunrise."
+    # Touching the reserve is not below it.
+    assert "reach 50%" in _peak_headline([(22, 10.0)], predicted_sunrise_soc_pct=20.0)["title"]
+    assert "protect the 10% reserve" in _peak_headline([(22, 9.9)], predicted_sunrise_soc_pct=20.0)["title"]
 
 
 def test_peak_charging_with_no_saved_path_goes_by_where_the_night_would_end():
