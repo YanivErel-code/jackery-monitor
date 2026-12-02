@@ -166,12 +166,39 @@ def test_minimum_block_expires_and_never_extends_a_long_run(monitor):
 def test_minimum_block_needs_a_fresh_executed_on_for_this_sunrise_and_config(monitor):
     assert min_block_until(monitor) is None
     on_run(monitor, 300)
-    assert min_block_until(monitor, now=NOW + 400) is None
+    assert min_block_until(monitor, now=NOW + 1000) is None
     assert min_block_until(monitor, sunrise=NOW + 9 * 3600) is None
     assert min_block_until(monitor, config={
         **monitor.smart_charge.get_config("MAIN"), "mode": "test"}) is None
     on_run(monitor, 100, action="off")
     assert min_block_until(monitor) is None
+
+
+def run_active(monitor, **overrides):
+    arguments = {"now": NOW, "sunrise": NOW + 8 * 3600,
+                 "config": monitor.smart_charge.get_config("MAIN"), **overrides}
+    return monitor._smart_charge_run_active("MAIN", **arguments)
+
+
+def test_one_tick_that_executes_nothing_does_not_end_the_run_in_progress(monitor):
+    # Ticks are about 302 s apart: after one tick that only recorded a skip,
+    # the last executed ON is a little over 600 s old.
+    on_run(monitor, 604)
+    monitor.state.energy.record_smart_charge_decision("MAIN", {
+        "decided_at": NOW - 302, "mode": "active", "action": "skip",
+        "sunrise_ts": NOW + 8 * 3600}, executed=False)
+    assert run_active(monitor) is True
+    assert min_block_until(monitor) == NOW - 604 + 45 * 60
+
+
+def test_a_run_is_forgotten_after_twenty_minutes_without_a_command_or_after_an_off(monitor):
+    on_run(monitor, 1100)
+    assert run_active(monitor) is True
+    assert run_active(monitor, now=NOW + 101) is False
+    assert min_block_until(monitor, now=NOW + 101) is None
+    assert run_active(monitor, sunrise=NOW + 9 * 3600) is False
+    on_run(monitor, 50, action="off")
+    assert run_active(monitor) is False
 
 
 def test_minimum_block_is_capped_at_sunrise(monitor):

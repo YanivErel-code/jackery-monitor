@@ -2263,6 +2263,15 @@ def _smart_charge_committed_until(device_sn: str, *, now: float, sunrise: float 
     return None
 
 
+# How far back the latest executed plug command still counts as the plug's
+# state. Ticks are about five minutes apart, so two of them span just over 600
+# seconds: with a 600-second look-back, a single tick that executed nothing
+# (stale telemetry, a failed plug command) made the next one forget the charge
+# in progress and plan it afresh, which can switch the plug off for a few
+# minutes. It happened twice during a charge in November 2026.
+SMART_CHARGE_RUN_LOOKBACK_S = 1200
+
+
 def _smart_charge_min_block_until(device_sn: str, *, now: float, sunrise: float | None,
                                   config: dict) -> int | None:
     """End of the minimum charge block for the ON run still in progress.
@@ -2279,7 +2288,8 @@ def _smart_charge_min_block_until(device_sn: str, *, now: float, sunrise: float 
     with state.energy._conn() as connection:
         latest = connection.execute(
             f"SELECT decided_at, action, sunrise_ts {executed} IN ('on','off') "
-            "ORDER BY decided_at DESC LIMIT 1", (device_sn, now - 600, now)).fetchone()
+            "ORDER BY decided_at DESC LIMIT 1",
+            (device_sn, now - SMART_CHARGE_RUN_LOOKBACK_S, now)).fetchone()
         if not latest or latest["action"] != "on" or latest["sunrise_ts"] != sunrise:
             return None
         last_off = connection.execute(
@@ -2303,7 +2313,8 @@ def _smart_charge_run_active(device_sn: str, *, now: float, sunrise: float | Non
             """SELECT action, sunrise_ts FROM smart_charge_decisions
                WHERE device_sn=? AND decided_at>=? AND decided_at<=?
                AND mode='active' AND executed=1 AND action IN ('on','off')
-               ORDER BY decided_at DESC LIMIT 1""", (device_sn, now - 600, now)).fetchone()
+               ORDER BY decided_at DESC LIMIT 1""",
+            (device_sn, now - SMART_CHARGE_RUN_LOOKBACK_S, now)).fetchone()
     return bool(latest and latest["action"] == "on" and latest["sunrise_ts"] == sunrise)
 
 

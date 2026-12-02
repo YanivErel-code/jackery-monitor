@@ -119,13 +119,14 @@ def test_minimum_block_keeps_a_started_run_on_in_the_cheapest_tier():
     assert result["plan_feasible"]
 
 
-def test_minimum_block_never_buys_at_a_dearer_rate_than_the_plan():
+def test_minimum_block_keeps_a_started_run_on_at_a_dearer_rate_too():
+    # A run of a few minutes is what the minimum prevents, at any tariff.
     inputs = arguments()
-    fresh = build_schedule(**inputs)
+    assert build_schedule(**inputs)["action"] == "off"
     result = build_schedule(**inputs, min_block_until_ts=NOW + 1800)
-    assert result["action"] == fresh["action"] == "off"
-    assert result["planned_intervals"] == fresh["planned_intervals"]
-    assert result["retained_charge_until_ts"] is None
+    assert result["action"] == "on"
+    assert result["planned_intervals"][0] == {"start": NOW, "end": NOW + 1800}
+    assert result["retained_charge_until_ts"] == NOW + 1800
 
 
 @pytest.mark.parametrize("updates", [

@@ -14,6 +14,11 @@ SCHEDULE_POLICY = "overnight_first_v1"
 # with the 15-minute nowcast slot they began in and restart minutes later
 # (20 of 34 ON runs in the week to 2026-11-20 lasted 15 minutes or less).
 MIN_CHARGE_BLOCK_S = 45 * 60
+# A running charge is not switched off for a pause shorter than this. Each
+# replan sizes the plan afresh and takes any surplus from the front of the
+# block before midnight, which for a charge already running means "stop now,
+# resume in five minutes" (on 19:29, off 19:59, on again 20:09, 2026-12-01).
+MIN_PAUSE_S = 60 * 60
 
 
 # A trimmed interval ends on this grid and leaves this much above the sunrise
@@ -50,7 +55,13 @@ def _hours(forecast, now, sunrise):
             raise ValueError("Forecast does not continuously cover now through sunrise")
         if start < covered - 1 and covered > now:
             raise ValueError("Forecast intervals overlap")
-        start, end = max(covered, start), min(float(sunrise), end)
+        # Intervals follow one another without a gap. The forecaster reports
+        # an interval's length to six decimals, so the start worked out from
+        # it can land a millisecond or two past the point already covered;
+        # left there, the simulated path and the clock drift apart by more
+        # than SOC_EPSILON and a reserve check at a point inside the interval
+        # can fail by that hair.
+        start, end = covered, min(float(sunrise), end)
         result.append(
             {
                 **hour,
@@ -133,7 +144,10 @@ def build_schedule(
 
 def _overnight_start(sunrise, tz_offset_seconds):
     offset = _finite(tz_offset_seconds, minimum=-14 * 3600, maximum=14 * 3600)
-    return math.floor((sunrise + offset) / 86400) * 86400 - offset
+    start = math.floor((sunrise + offset) / 86400) * 86400 - offset
+    # A whole second stays an int, so a slot split at local midnight keeps
+    # integer edges like every other slot.
+    return int(start) if start == int(start) else start
 
 
 def _build_schedule(
@@ -260,6 +274,16 @@ def _build_schedule(
                 return hour["ts"]
         return None
 
+    def holds(projected):
+        return (violation(projected) is None
+                and projected[-1]["predicted_soc"] >= target + TRIM_HEADROOM_PCT - SOC_EPSILON)
+
+    def blocked(begin, finish):
+        # Hours in which the home alone takes all the outlet can supply.
+        return bypass and any(
+            hour["ts"] > begin and hour["ts"] - hour["duration_h"] * 3600 < finish
+            and hour["output_w"] >= supply_limit for hour in hours)
+
     # `accept` is the sunrise level the plan must reach to count as feasible;
     # `stop_at` is where it stops adding (and keeps) charging.
     accept = stop_at = target
@@ -276,14 +300,18 @@ def _build_schedule(
     retained_interval = None
     if committed_until_ts is not None:
         committed_until_ts = _finite(committed_until_ts)
-    if min_block_until_ts is not None and slots:
-        # The minimum block only moves charging earlier inside the cheapest
-        # remaining tariff tier; it never buys dearer energy than the plan
-        # would, and it obeys the same hold, budget and coverage gates below.
+    minimum_run = False
+    if min_block_until_ts is not None:
+        # A started run lasts its minimum at any tariff, and also once the
+        # target is covered: a run of a few minutes is what the minimum is
+        # there to prevent, and the most it can add is the rest of the block.
+        # A hold, the duration budget and a full battery still end the run.
         min_block_until_ts = _finite(min_block_until_ts)
-        current = next((slot for slot in slots if slot["start"] <= now < slot["end"]), None)
-        if current is not None and current["rate"] <= min(slot["rate"] for slot in slots):
+        full = ceiling if ceiling is not None else 100.0
+        if min_block_until_ts > now and soc < full - SOC_EPSILON:
+            minimum_run = True
             committed_until_ts = max(committed_until_ts or min_block_until_ts, min_block_until_ts)
+    held_past_cover = False
     if committed_until_ts is not None:
         baseline_covered = (
             min(soc, *(hour["predicted_soc"] for hour in baseline)) >= reserve - SOC_EPSILON
@@ -293,8 +321,9 @@ def _build_schedule(
             committed_until_ts > now
             and not_before <= now
             and remaining >= 1
-            and not baseline_covered
+            and (minimum_run or not baseline_covered)
         ):
+            held_past_cover = baseline_covered
             for index, slot in enumerate(slots):
                 if slot["start"] <= now < slot["end"]:
                     end = math.floor(min(committed_until_ts, slot["end"], now + remaining))
@@ -307,6 +336,14 @@ def _build_schedule(
                         else:
                             slot["start"] = end
                         trace = project(selected)
+                        # The path is checked against the best achievable one
+                        # point by point. Without a point of its own at the
+                        # end of this interval, the achievable level there is
+                        # read off between two others and can come out a hair
+                        # higher. On a battery under the reserve that read as
+                        # a breach no later slot could repair, and the plan
+                        # shrank to this interval alone (0% at sunrise shown).
+                        ideal = project([retained_interval, *(slots[item] for item in unused)])
                     break
     while unused and remaining >= 1:
         breach = violation(trace)
@@ -419,10 +456,6 @@ def _build_schedule(
                     return {"start": interval["end"] - steps * TRIM_STEP_S, "end": interval["end"]}
                 return {"start": interval["start"], "end": interval["start"] + steps * TRIM_STEP_S}
 
-            def holds(projected):
-                return (violation(projected) is None
-                        and projected[-1]["predicted_soc"] >= target + TRIM_HEADROOM_PCT - SOC_EPSILON)
-
             low, high = 1, (interval["end"] - interval["start"]) // TRIM_STEP_S
             if high >= 1 and holds(project([*others, shortened(high)])):
                 while low < high:
@@ -434,6 +467,59 @@ def _build_schedule(
                 if low * TRIM_STEP_S < interval["end"] - interval["start"]:
                     selected = [*others, shortened(low)]
                     trace = project(selected)
+    # A running charge is one run. The trim above shortens the block before
+    # midnight from its front, and a replan can leave "now" between two
+    # intervals; either switches the plug off for a few minutes. A pause
+    # shorter than MIN_PAUSE_S is charged through, and what that adds comes
+    # off the end of the run instead, where it opens no new pause.
+    bridged = False
+    if charging_now and selected and not unavailable and not_before <= now:
+        run, fills, run_end = [], [], now
+        for interval in sorted(selected, key=lambda item: item["start"]):
+            if interval["end"] <= run_end:
+                continue
+            if interval["start"] > run_end:
+                if interval["start"] - run_end >= MIN_PAUSE_S or blocked(run_end, interval["start"]):
+                    break
+                fills.append({"start": run_end, "end": interval["start"]})
+                run.append(fills[-1])
+            run.append(interval)
+            run_end = interval["end"]
+        if fills:
+            later = [interval for interval in selected if not any(interval is item for item in run)]
+
+            def cut(seconds):
+                end = run_end - seconds
+                kept = []
+                for interval in run:
+                    if interval is retained_interval or interval["end"] <= end:
+                        kept.append(interval)
+                    elif interval["start"] < end:
+                        kept.append({"start": interval["start"], "end": end})
+                return [*kept, *later]
+
+            added = sum(fill["end"] - fill["start"] for fill in fills)
+            spent = sum(interval["end"] - interval["start"] for interval in selected)
+            # The duration budget is a hard limit; beyond it, whole steps come
+            # off only while the reserve and sunrise path still hold.
+            best = max(0, math.ceil(spent + added - max(0, budget_seconds)))
+            for steps in range(int(added // TRIM_STEP_S), 0, -1):
+                if steps * TRIM_STEP_S <= best:
+                    break
+                if holds(project(cut(steps * TRIM_STEP_S))):
+                    best = steps * TRIM_STEP_S
+                    break
+            bridged = fills[0]["start"] == now
+            # The run goes back into pieces that follow the forecast's own
+            # intervals. A fill kept as an interval of its own leaves an edge
+            # a few seconds after "now", and the controller plans again at
+            # every edge: with the duration budget holding such an edge just
+            # ahead of the clock, that was a new plan every two seconds.
+            run = [interval for interval in cut(best) if not any(interval is item for item in later)]
+            run_end = max(interval["end"] for interval in run)
+            edges = [now, *(edge for edge in (int(hour["ts"]) for hour in hours) if now < edge < run_end), run_end]
+            selected = [*({"start": begin, "end": finish} for begin, finish in pairwise(edges)), *later]
+            trace = project(selected)
     selected.sort(key=lambda interval: interval["start"])
     minimum = min([soc, *(hour["predicted_soc"] for hour in trace)])
     scheduled_sunrise = trace[-1]["predicted_soc"]
@@ -451,6 +537,10 @@ def _build_schedule(
         reason = "charging duration budget exhausted"
     elif unavailable:
         reason = "charging unavailable while appliance/manual hold is active"
+    elif active and bridged:
+        reason = "charging now: staying on through a pause shorter than an hour"
+    elif active and held_past_cover and selected == [retained_interval]:
+        reason = "charging now: finishing the minimum run; reserve and sunrise target are covered"
     elif active:
         reason = "charging now: protecting reserve and sunrise target"
     elif selected:
