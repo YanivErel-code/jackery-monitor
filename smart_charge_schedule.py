@@ -486,14 +486,22 @@ def _build_schedule(
             # The duration budget is a hard limit; beyond it, whole steps come
             # off only while the reserve and sunrise path still hold.
             best = max(0, math.ceil(spent + added - max(0, budget_seconds)))
-            for steps in range(added // TRIM_STEP_S, 0, -1):
+            for steps in range(int(added // TRIM_STEP_S), 0, -1):
                 if steps * TRIM_STEP_S <= best:
                     break
                 if holds(project(cut(steps * TRIM_STEP_S))):
                     best = steps * TRIM_STEP_S
                     break
             bridged = fills[0]["start"] == now
-            selected = cut(best)
+            # The run goes back into pieces that follow the forecast's own
+            # intervals. A fill kept as an interval of its own leaves an edge
+            # a few seconds after "now", and the controller plans again at
+            # every edge: with the duration budget holding such an edge just
+            # ahead of the clock, that was a new plan every two seconds.
+            run = [interval for interval in cut(best) if not any(interval is item for item in later)]
+            run_end = max(interval["end"] for interval in run)
+            edges = [now, *(edge for edge in (int(hour["ts"]) for hour in hours) if now < edge < run_end), run_end]
+            selected = [*({"start": begin, "end": finish} for begin, finish in pairwise(edges)), *later]
             trace = project(selected)
     selected.sort(key=lambda interval: interval["start"])
     minimum = min([soc, *(hour["predicted_soc"] for hour in trace)])
