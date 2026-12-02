@@ -71,6 +71,20 @@ def test_what_the_bridge_adds_comes_off_the_end_of_the_run():
     assert 80 + TRIM_HEADROOM_PCT <= result["scheduled_sunrise_soc_pct"] < 80 + TRIM_HEADROOM_PCT + 0.3
 
 
+def test_nothing_comes_off_the_end_that_the_sunrise_target_needs():
+    # A quiet home in the bridged minutes: charging through them stores less
+    # than the same minutes at the end of the night would have.
+    inputs = evening(soc=53.1)
+    for hour in inputs["forecast"]["forecast"][:2]:
+        hour.update(output_w=0, load_w=400)
+    result = build_schedule(**inputs, charging_now=True)
+    intervals = result["planned_intervals"]
+    assert intervals[0] == {"start": inputs["now"], "end": inputs["now"] + 901}
+    assert intervals[-1]["end"] == SUNRISE - 600        # not the 900 seconds that were added
+    assert result["scheduled_sunrise_soc_pct"] >= 80 + TRIM_HEADROOM_PCT
+    assert result["plan_feasible"]
+
+
 def test_idle_plug_still_waits_for_the_planned_start():
     inputs = evening()
     result = build_schedule(**inputs)
