@@ -194,6 +194,10 @@ def _charging_rows(app, monkeypatch, rows):
     """Record decision rows (seconds ago, action, confirmed, saved inputs) for a device in active mode."""
     sn = "MOCK"
     monkeypatch.setattr(app, "serialize_status", lambda: {"telemetry": {}, "device": {"device_sn": sn}})
+
+    async def no_tick(*args, **kwargs):     # the background loop must not add a decision of its own
+        return None
+    monkeypatch.setattr(app, "_smart_charge_evaluate", no_tick)
     app.smart_charge.set_config({**app.smart_charge.get_config(sn), "mode": "active",
                                  "kasa_device_host": "plug.test"}, device_sn=sn)
     now = int(time.time())
