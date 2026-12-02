@@ -496,12 +496,25 @@ def test_minimum_run_on_a_battery_under_the_reserve_keeps_the_whole_plan(block):
     assert result["scheduled_min_soc_pct"] == 5.2
 
 
-
-def test_a_pause_is_bridged_where_local_midnight_falls_inside_a_forecast_interval():
-    # A time zone on the half hour: the slot is split at local midnight, and
-    # that edge used to be a float, which the bridge could not count in steps.
-    inputs = evening(now="23:10:00", soc=63, tz_offset_seconds=5 * 3600 + 1800)
-    for soc in (60.9, 62.0, 63.0, 64.5):
-        result = build_schedule(**{**inputs, "current_soc_pct": soc}, charging_now=True)
-        assert result["action"] in ("on", "off")
-        assert all(isinstance(edge, int) for item in result["planned_intervals"] for edge in item.values())
+@pytest.mark.parametrize("soc", [60.9, 62.0, 64.0, 66.0])
+def test_a_pause_is_bridged_where_local_midnight_falls_inside_a_forecast_interval(soc):
+    # A time zone on the half hour (UTC+05:30), 23:10 local, a charge running
+    # and a few minutes still wanted before midnight. The forecast hour that
+    # holds local midnight is split there, and that edge used to be a float,
+    # which the bridge could not count in steps: the tick was skipped.
+    offset = 5 * 3600 + 1800
+    sunrise = int(datetime.fromisoformat("2026-12-02T07:00:00+05:30").timestamp())
+    now = int(datetime.fromisoformat("2026-12-01T23:10:00+05:30").timestamp())
+    edges = sorted({now, now + 901, *range(now // 3600 * 3600 + 3600, sunrise, 3600), sunrise})
+    inputs = evening(soc=soc, tz_offset_seconds=offset)
+    inputs.update(now=now, sunrise=sunrise)
+    inputs["forecast"]["forecast"] = [
+        {"ts": end, "duration_h": round((end - begin) / 3600, 6), "solar_w": 0, "load_w": 880, "output_w": 480}
+        for begin, end in pairwise(edges)]
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "on"
+    assert all(isinstance(edge, int) for item in result["planned_intervals"] for edge in item.values())
+    # The plan of an idle plug starts its overnight block at that split.
+    idle = build_schedule(**inputs)["planned_intervals"]
+    assert sunrise - 7 * 3600 in {item["start"] for item in idle}
+    assert all(isinstance(edge, int) for item in idle for edge in item.values())
