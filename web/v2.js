@@ -335,7 +335,7 @@
     const p = o.plan, next = p.blocks[0];
     $('charging-sub').textContent = o.mode === 'active'
       ? 'Automatic grid charging · plan checked at ' + clock(o.decided_at, true) : 'Automatic charging is off';
-    if (p.charging_now && next) $('next-title').textContent = 'Charging now, until ' + clock(next.end);
+    if (p.charging_now) $('next-title').textContent = p.charging_until_ts ? 'Charging now, until ' + clock(p.charging_until_ts) : 'Charging now';
     else if (next) $('next-title').textContent = clock(next.start) + ' – ' + clock(next.end);
     else $('next-title').textContent = 'No grid charging planned';
     const more = p.blocks.length > 1 ? ' across ' + p.blocks.length + ' blocks' : '';

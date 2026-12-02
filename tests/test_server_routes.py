@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -187,6 +188,57 @@ def test_app_summary_is_compact_and_carries_the_headline(client, app):
         assert body["headline"]["state"] == "manual" and body["headline"]["title"]
     assert body["charging_now"] is False and body["next_charge_ts"] is None
     assert len(r.content) < 2000
+
+
+def _charging_rows(app, monkeypatch, rows):
+    """Record decision rows (seconds ago, action, confirmed, saved inputs) for a device in active mode."""
+    sn = "MOCK"
+    monkeypatch.setattr(app, "serialize_status", lambda: {"telemetry": {}, "device": {"device_sn": sn}})
+
+    async def no_tick(*args, **kwargs):     # the background loop must not add a decision of its own
+        return None
+    monkeypatch.setattr(app, "_smart_charge_evaluate", no_tick)
+    app.smart_charge.set_config({**app.smart_charge.get_config(sn), "mode": "active",
+                                 "kasa_device_host": "plug.test"}, device_sn=sn)
+    now = int(time.time())
+    for offset, action, executed, snapshot in rows:
+        app.state.energy.record_smart_charge_decision(sn, {
+            "decided_at": now - offset, "mode": "active", "action": action, "reason": "plan",
+            "current_soc_pct": 50.0, "sunrise_ts": now + 8 * 3600}, executed=executed, input_snapshot=snapshot)
+    return sn, now
+
+
+def test_pages_and_widgets_keep_charging_through_an_unanswered_plug_command(client, app, monkeypatch):
+    # Oldest to newest: off, ON confirmed, ON unanswered. The route hands the
+    # rows over newest first; read in the wrong order this would say "off".
+    now = int(time.time())
+    block = [{"start": now - 900, "end": now + 1800}]
+    sn, now = _charging_rows(app, monkeypatch, [
+        (40 * 3600, "off", True, None),
+        (30 * 3600, "on", True, None),                      # yesterday's charge began before the listed day ...
+        (20 * 3600, "off", True, None),                     # ... and ended inside it
+        (900, "off", True, None), (600, "on", True, None),
+        (20, "on", False, {"version": 1, "planned_intervals": block})])
+    summary = client.get("/api/app/summary").json()
+    assert summary["charging_now"] is True
+    assert summary["headline"]["state"] in ("charging", "charging_peak")
+    assert summary["until_ts"] == block[0]["end"]
+    overview = client.get("/api/v2/overview", params={"device_sn": sn}).json()
+    assert overview["plan"]["charging_until_ts"] == block[0]["end"]
+    events = [(event["kind"], event["detail"].split(" ·")[0]) for event in overview["activity"]]
+    assert events == [("charge_start", "plan"), ("charge_end", "600 minutes")]
+
+
+def test_a_charge_with_no_planned_end_gives_the_widgets_no_end_time(client, app, monkeypatch):
+    # The ON is unanswered and the plan's only block is still ahead: its end
+    # is not the end of the charge that is running.
+    now = int(time.time())
+    later = [{"start": now + 3600, "end": now + 7200}]
+    _charging_rows(app, monkeypatch, [(600, "on", True, None),
+                                      (20, "on", False, {"version": 1, "planned_intervals": later})])
+    summary = client.get("/api/app/summary").json()
+    assert summary["charging_now"] is True and summary["until_ts"] is None
+    assert summary["next_charge_ts"] == later[0]["start"]
 
 
 def test_app_summary_requires_sign_in(app):

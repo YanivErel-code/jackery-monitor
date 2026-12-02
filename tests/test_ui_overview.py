@@ -240,6 +240,187 @@ def test_activity_reports_changes_not_ticks():
     assert "180 minutes on hold" in events[2]["detail"]
 
 
+def _tick(offset, action, executed=True, reason="overnight-first plan", soc=60.0, **over):
+    return {"decided_at": int(NOW) + offset, "mode": "active", "action": action, "executed": executed,
+            "reason": reason, "current_soc_pct": soc, **over}
+
+
+def test_an_unanswered_plug_command_does_not_end_the_charge_in_the_list():
+    # 2 December 2026: on since 8:09 PM, three ON commands in a row unanswered
+    # at 4:59 AM (the network was down for 80 seconds), answered again at 5:01,
+    # off at 6:55. Shown as two charges with a two-minute stop that never was.
+    rows = [_tick(0, "off", reason="waiting"),
+            _tick(600, "on", soc=53.0), _tick(900, "on", soc=53.2), _tick(31800, "on", soc=76.3),
+            _tick(32040, "on", executed=False, soc=76.5), _tick(32080, "on", executed=False, soc=76.5),
+            _tick(32100, "on", executed=False, soc=76.5),
+            _tick(32190, "on", soc=76.5), _tick(38400, "on", soc=80.8),
+            _tick(39360, "off", reason="AC not needed", soc=81.0)]
+    events = ui_overview.activity(rows, TZ)
+    assert [e["kind"] for e in events] == ["charge_end", "charge_start"]
+    assert events[0]["detail"] == "646 minutes · 53% to 81%"
+    assert ui_overview.shown_states(rows) == ["idle"] + ["charging"] * 8 + ["idle"]
+
+
+def test_a_tick_that_sends_no_command_changes_nothing_in_the_list():
+    rows = [_tick(0, "on"), _tick(300, "skip", executed=False, reason="awaiting fresh expansion-pack state"),
+            _tick(600, "on"), _tick(900, "off", reason="waiting")]
+    events = ui_overview.activity(rows, TZ)
+    assert [e["kind"] for e in events] == ["charge_end"]
+    assert events[0]["detail"].startswith("15 minutes")
+    idle = [_tick(0, "off", reason="waiting"), _tick(300, "skip", executed=False), _tick(600, "off", reason="waiting")]
+    assert ui_overview.activity(idle, TZ) == []
+
+
+def test_the_list_follows_the_plug_not_the_plan_when_a_command_goes_unanswered():
+    # The stop is not confirmed until the second attempt: the charge ends there.
+    late_off = [_tick(0, "on", soc=50.0), _tick(300, "off", executed=False, reason="AC not needed", soc=51.0),
+                _tick(600, "off", reason="AC not needed", soc=52.0)]
+    events = ui_overview.activity(late_off, TZ)
+    assert [(e["kind"], e["ts"]) for e in events] == [("charge_end", int(NOW) + 600)]
+    assert events[0]["detail"] == "10 minutes · 50% to 52%"
+    # The start is not confirmed until the second attempt: the charge starts there.
+    late_on = [_tick(0, "off", reason="waiting"), _tick(300, "on", executed=False), _tick(600, "on")]
+    assert [(e["kind"], e["ts"]) for e in ui_overview.activity(late_on, TZ)] == [("charge_start", int(NOW) + 600)]
+
+
+def test_a_laundry_hold_and_a_mode_change_still_end_the_charge_at_once():
+    hold = [_tick(0, "on"), _tick(30, "off", executed=False, reason="LG 240 V interlock: Dryer is ON"),
+            _tick(600, "on", executed=False), _tick(900, "on")]
+    assert ui_overview.shown_states(hold) == ["charging", "hold", "idle", "charging"]
+    assert [e["kind"] for e in ui_overview.activity(hold, TZ)] == ["charge_start", "hold_end", "hold_start", "charge_end"]
+    test_mode = [_tick(0, "on"), _tick(300, "on", executed=False, mode="test"), _tick(600, "on", executed=False)]
+    assert ui_overview.shown_states(test_mode) == ["charging", "idle", "idle"]
+
+
+def _page(rows, **snapshot):
+    return ui_overview.build_overview(
+        now=float(rows[-1]["decided_at"]) + 20, device_sn="SN", decision=_decision(**rows[-1]),
+        snapshot=_snapshot(**snapshot), config=CONFIG, cost_plan=PLAN, tz_offset_seconds=TZ,
+        day_start=DAY_START, decision_rows=rows)
+
+
+def test_headline_and_widgets_keep_charging_through_an_unanswered_command():
+    block = [{"start": NOW - 600, "end": NOW + 1500}]
+    rows = [_tick(-600, "on"), _tick(-300, "on"), _tick(0, "on", executed=False)]
+    page = _page(rows, planned_intervals=block)
+    assert page["headline"]["title"] == "Charging from the grid at $0.25 until 3 PM."
+    assert page["plan"]["charging_now"] is True and page["plan"]["charging_until_ts"] == NOW + 1500
+    # The same latest decision with the plug last confirmed off is not a charge.
+    idle = _page([_tick(-600, "off", reason="waiting"), _tick(0, "on", executed=False)], planned_intervals=block)
+    assert idle["headline"]["state"] == "scheduled" and idle["plan"]["charging_now"] is False
+    assert idle["plan"]["charging_until_ts"] is None        # a block holds "now", but nothing is charging
+
+
+def test_an_unanswered_stop_says_so_instead_of_giving_a_reason_to_charge():
+    # The plan has moved on (next charge at midnight) but the plug never got the OFF.
+    for latest in (_tick(0, "off", executed=False, reason="waiting"),                         # no answer
+                   _tick(0, "off", executed=False, reason="waiting", reported_is_on=True)):   # "still on"
+        page = _page([_tick(-600, "on"), latest])
+        assert page["headline"]["state"] == "charging" and page["headline"]["tone"] == "warn"
+        assert page["headline"]["title"] == "Still charging: the plug has not confirmed the stop."
+        assert page["plan"]["charging_now"] is True and page["plan"]["charging_until_ts"] is None
+    # Past 3 PM the rate is dearer; the headline must not invent a purpose for it.
+    late = [_tick(1500 - 600, "on"), _tick(1500 + 30, "off", executed=False, reason="waiting")]
+    assert _page(late)["headline"]["title"] == "Still charging: the plug has not confirmed the stop."
+
+
+def test_a_tick_that_decides_nothing_during_a_charge_keeps_the_plain_charging_headline():
+    page = _page([_tick(-600, "on"), _tick(0, "skip", executed=False, reason="awaiting fresh main SOC")])
+    assert page["plan"]["charging_now"] is True
+    assert page["headline"]["title"] == "Charging from the grid at $0.25."
+    assert page["headline"]["tone"] == "ok"
+
+
+def test_headline_and_widgets_follow_the_latest_confirmed_command():
+    stopped = _page([_tick(-900, "on"), _tick(-600, "on"), _tick(-300, "on"), _tick(0, "off", reason="waiting")])
+    assert stopped["plan"]["charging_now"] is False and stopped["headline"]["state"] == "scheduled"
+    assert stopped["plan"]["charging_until_ts"] is None
+    block = [{"start": NOW - 60, "end": NOW + 1500}]
+    started = _page([_tick(-900, "off", reason="waiting"), _tick(-600, "off", reason="waiting"),
+                     _tick(-300, "off", reason="waiting"), _tick(0, "on")], planned_intervals=block)
+    assert started["plan"]["charging_now"] is True and started["headline"]["state"] == "charging"
+    assert started["plan"]["charging_until_ts"] == NOW + 1500
+
+
+def test_a_laundry_hold_is_not_a_charge_on_the_widgets():
+    lg = {"blocked_now": True, "appliances": []}
+    page = _page([_tick(-600, "on"), _tick(0, "off", reason="LG 240 V interlock: Dryer is ON")], lg_protection=lg)
+    assert page["headline"]["state"] == "hold" and page["plan"]["charging_now"] is False
+
+
+def test_an_unanswered_on_outside_any_block_gives_no_end_time():
+    page = _page([_tick(-600, "on"), _tick(0, "on", executed=False)])       # the plan's next block is at midnight
+    assert page["plan"]["charging_now"] is True and page["plan"]["charging_until_ts"] is None
+    assert page["headline"]["title"] == "Charging from the grid at $0.25."
+
+
+def test_a_confirmed_on_just_ahead_of_its_block_still_gives_the_end_time():
+    page = _page([_tick(0, "on")], planned_intervals=[{"start": NOW + 60, "end": NOW + 1500}])
+    assert page["headline"]["title"] == "Charging from the grid at $0.25 until 3 PM."
+    assert page["plan"]["charging_until_ts"] == NOW + 1500
+
+
+def test_a_period_that_opens_on_an_unanswered_command_starts_idle():
+    rows = [_tick(0, "on", executed=False), _tick(300, "on"), _tick(600, "off", reason="waiting")]
+    assert ui_overview.shown_states(rows) == ["idle", "charging", "idle"]
+    assert [(e["kind"], e["ts"]) for e in ui_overview.activity(rows, TZ)] == [
+        ("charge_end", int(NOW) + 600), ("charge_start", int(NOW) + 300)]
+    assert ui_overview.shown_states([_tick(0, "skip", executed=False)]) == ["idle"]
+    off_mode = [_tick(0, "on"), _tick(300, "skip", executed=False, mode="off", reason="smart-charge disabled")]
+    assert ui_overview.shown_states(off_mode) == ["charging", "idle"]
+
+
+def test_the_plugs_own_answer_counts_when_it_is_the_opposite_of_the_command():
+    # ON asked, the plug says it is off: that is not a charge, mid-run or at the start.
+    refused = [_tick(0, "on"), _tick(300, "on", executed=False, reported_is_on=False), _tick(600, "on", executed=False)]
+    assert ui_overview.shown_states(refused) == ["charging", "idle", "idle"]
+    assert [e["kind"] for e in ui_overview.activity(refused, TZ)] == ["charge_end"]
+    assert _page(refused[:2])["plan"]["charging_now"] is False
+    # OFF asked, the plug says it is still on: the charge has not ended.
+    stuck = [_tick(0, "on"), _tick(300, "off", executed=False, reason="waiting", reported_is_on=True),
+             _tick(600, "off", reason="waiting")]
+    assert ui_overview.shown_states(stuck) == ["charging", "charging", "idle"]
+    # OFF asked while off, the plug says it is on (switched by hand): that is a charge.
+    by_hand = [_tick(0, "off", reason="waiting"), _tick(300, "off", executed=False, reason="waiting", reported_is_on=True)]
+    assert ui_overview.shown_states(by_hand) == ["idle", "charging"]
+
+
+def test_a_laundry_hold_lasts_through_a_tick_that_decides_nothing():
+    hold = "LG 240 V interlock: Dryer is ON"
+    rows = [_tick(0, "off", reason=hold), _tick(300, "skip", executed=False, reason="awaiting fresh main SOC"),
+            _tick(600, "off", reason=hold), _tick(900, "off", reason="waiting")]
+    assert ui_overview.shown_states(rows) == ["hold", "hold", "hold", "idle"]
+    assert [e["kind"] for e in ui_overview.activity(rows, TZ)] == ["hold_end"]
+    # A plan made after the hold ends it, answered or not; the plug was off.
+    after = [_tick(0, "off", reason=hold), _tick(300, "on", executed=False)]
+    assert ui_overview.shown_states(after) == ["hold", "idle"]
+
+
+def test_a_charge_under_way_before_the_listed_day_keeps_its_real_start():
+    # Rows reach back before the day that is listed: the charge that began
+    # there is measured from its start, and its start is not listed.
+    rows = [_tick(-90000, "off", reason="waiting"), _tick(-87000, "on", soc=50.0), _tick(-86700, "on", soc=50.2),
+            _tick(-80000, "on", soc=58.0), _tick(-60000, "off", reason="AC not needed", soc=81.0)]
+    listed = ui_overview.activity(rows, TZ, since_ts=NOW - 86400)
+    assert [(e["kind"], e["detail"]) for e in listed] == [("charge_end", "450 minutes · 50% to 81%")]
+    # Counted from the first row of the day instead, it read 445 minutes from 50%.
+    assert ui_overview.activity(rows[2:], TZ)[0]["detail"] == "445 minutes · 50% to 81%"
+    page = ui_overview.build_overview(
+        now=NOW, device_sn="SN", decision=_decision(**rows[-1]), snapshot=_snapshot(), config=CONFIG,
+        cost_plan=PLAN, tz_offset_seconds=TZ, day_start=DAY_START, decision_rows=rows,
+        activity_since=NOW - 86400)
+    assert [e["kind"] for e in page["activity"]] == ["charge_end"]
+
+
+def test_without_the_decision_log_the_latest_decision_alone_decides():
+    on = _overview(decision=_decision(action="on", executed=True),
+                   snapshot=_snapshot(planned_intervals=[{"start": NOW - 600, "end": NOW + 1500}]))
+    assert on["plan"]["charging_now"] is True and on["headline"]["state"] == "charging"
+    assert on["plan"]["charging_until_ts"] == NOW + 1500
+    unanswered = _overview(decision=_decision(action="on", executed=False))
+    assert unanswered["plan"]["charging_now"] is False and unanswered["headline"]["state"] == "scheduled"
+
+
 def test_missing_decision_still_returns_a_page():
     out = ui_overview.build_overview(
         now=NOW, device_sn="SN", decision=None, snapshot=None, config={"mode": "off"},

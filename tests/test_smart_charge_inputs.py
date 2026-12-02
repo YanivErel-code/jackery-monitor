@@ -201,6 +201,22 @@ def test_a_run_is_forgotten_after_twenty_minutes_without_a_command_or_after_an_o
     assert run_active(monitor) is False
 
 
+def test_decision_rows_carry_the_plugs_own_answer_only_where_it_did_not_confirm(monitor):
+    def record(offset, executed, snapshot):
+        monitor.state.energy.record_smart_charge_decision("MAIN", {
+            "decided_at": NOW - offset, "mode": "active", "action": "on"}, executed=executed, input_snapshot=snapshot)
+    record(400, True, {"actuation": {"requested_on": True, "reported_is_on": True}})
+    record(300, False, {"actuation": {"requested_on": True, "reported_is_on": False}})    # answered: off
+    record(200, False, {"version": 1})                                                    # no answer
+    record(100, False, None)                                                              # nothing saved
+    with monitor.state.energy._conn() as connection:
+        connection.execute("INSERT INTO smart_charge_decisions (decided_at, device_sn, mode, action, executed, "
+                           "input_snapshot_json) VALUES (?, 'MAIN', 'active', 'on', 0, '{broken')", (NOW - 50,))
+    rows = monitor.state.energy.list_smart_charge_decisions("MAIN", since_ts=NOW - 500)
+    assert [row["reported_is_on"] for row in rows] == [None, None, None, False, None]     # newest first
+    assert [row["executed"] for row in rows] == [False, False, False, False, True]
+
+
 def test_minimum_block_is_capped_at_sunrise(monitor):
     on_run(monitor, 300, sunrise=NOW + 600)
     assert min_block_until(monitor, sunrise=NOW + 600) == NOW + 600

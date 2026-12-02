@@ -5204,8 +5204,10 @@ def api_v2_overview(device_sn: str | None = None):
         raise HTTPException(400, "no active device")
     _require_portable_device(device_sn)
     now = time.time()
+    # The list shows a day; the rows reach a day further back so that a charge
+    # or hold already under way at the start of that day keeps its real start.
     rows = state.energy.list_smart_charge_decisions(
-        device_sn, limit=4000, since_ts=int(now) - 24 * 3600)
+        device_sn, limit=4000, since_ts=int(now) - 48 * 3600)
     decision = rows[0] if rows else None
     snapshot = (state.energy.smart_charge_decision_inputs(device_sn, decision["decided_at"])
                 if decision else None)
@@ -5223,7 +5225,8 @@ def api_v2_overview(device_sn: str | None = None):
         now=now, device_sn=device_sn, decision=decision, snapshot=snapshot,
         config=smart_charge.get_config(device_sn), cost_plan=cost_module.get_plan(),
         tz_offset_seconds=tz_off, decision_rows=list(reversed(rows)),
-        hourly_rows=hourly, day_start=day_start, appliance_aliases=aliases)
+        hourly_rows=hourly, day_start=day_start, appliance_aliases=aliases,
+        activity_since=now - 24 * 3600)
     # Lets an open page notice a deploy and reload itself.
     return {**overview, "ui_build": ui_build()}
 
@@ -5274,7 +5277,7 @@ def api_app_summary():
     if overview["headline"]["state"] == "hold":
         until = overview["laundry"]["charge_not_before_ts"]
     elif overview["plan"]["charging_now"]:
-        until = next((b["end"] for b in blocks if b["start"] <= summary["now"] < b["end"]), None)
+        until = overview["plan"]["charging_until_ts"]
     summary.update(
         until_ts=until,
         headline=overview["headline"],
