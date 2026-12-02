@@ -115,6 +115,46 @@ def test_charging_headline_distinguishes_cheap_from_peak_charging():
     assert peak["headline"]["title"] == "Charging now at the $0.43 rate to protect the 10% reserve."
 
 
+def _peak_headline(levels, **decision):
+    """The headline at 22:35, charging at the $0.41 rate, with the battery's path if left alone
+    given as (hour of the night, level) pairs: hour 22 ends at 23:00, hour 24 at 01:00."""
+    path = [{"ts": DAY_START + (hour + 1) * 3600, "duration_h": 1.0, "predicted_soc": level}
+            for hour, level in levels]
+    return ui_overview.build_overview(
+        now=NOW + 8 * 3600, device_sn="SN", decision=_decision(action="on", executed=True, **decision),
+        snapshot=_snapshot(planned_intervals=[{"start": NOW + 8 * 3600 - 600, "end": SUNRISE}],
+                           baseline_forecast=path),
+        config=CONFIG, cost_plan=PLAN, tz_offset_seconds=TZ, day_start=DAY_START)["headline"]
+
+
+def test_peak_charging_for_the_sunrise_target_does_not_claim_the_reserve():
+    # 1 December 2026: left alone the battery would go from 51% to 26% by
+    # sunrise, nowhere near the reserve. The dearer rate is paid for the target.
+    head = _peak_headline([(22, 49.0), (23, 46.0), (24, 43.0), (28, 31.0), (30, 26.0)],
+                          target_sunrise_soc_pct=80.0, predicted_sunrise_soc_pct=26.0)
+    assert head["state"] == "charging_peak" and head["tone"] == "warn"
+    assert head["title"] == "Charging now at the $0.41 rate to reach 80% by sunrise."
+
+
+def test_peak_charging_names_the_reserve_only_when_it_is_at_stake_before_the_cheap_rate():
+    # Below the 10% reserve before midnight, when the $0.25 rate begins.
+    soon = _peak_headline([(22, 11.0), (23, 8.0), (24, 5.0)], predicted_sunrise_soc_pct=0.0)
+    assert soon["title"] == "Charging now at the $0.41 rate to protect the 10% reserve."
+    # Below it only at 5 AM: the cheap hours from midnight can deal with that.
+    later = _peak_headline([(22, 30.0), (23, 27.0), (24, 24.0), (28, 12.0), (29, 9.0)],
+                           predicted_sunrise_soc_pct=5.0)
+    assert later["title"] == "Charging now at the $0.41 rate to reach 50% by sunrise."
+
+
+def test_peak_charging_with_no_saved_path_goes_by_where_the_night_would_end():
+    assert _peak_headline([], predicted_sunrise_soc_pct=3.0)["title"] == (
+        "Charging now at the $0.41 rate to protect the 10% reserve.")
+    assert _peak_headline([], predicted_sunrise_soc_pct=30.0)["title"] == (
+        "Charging now at the $0.41 rate to reach 50% by sunrise.")
+    assert _peak_headline([], predicted_sunrise_soc_pct=30.0, target_sunrise_soc_pct=None)["title"] == (
+        "Charging now at the $0.41 rate.")
+
+
 def test_plug_on_without_charging_outranks_everything():
     out = _overview(decision=_decision(action="on"),
                     snapshot=_snapshot(charge_verification={"status": "not_charging"}))
