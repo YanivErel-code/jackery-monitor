@@ -136,29 +136,40 @@ def projection(snapshot: dict, blocks: list[dict], now: float, soc_pct: float | 
 def shown_states(rows) -> list[str]:
     """What to show for each decision row, oldest first: "hold", "charging" or "idle".
 
-    The plug is in the state of its last confirmed command. A row whose
-    command got no answer (the plug or the network could not be reached), or
-    that sent none (a skipped tick), leaves that state as it was. Counting such
-    a row as "not charging" showed "Charge finished" at 4:59 AM and "Charge
-    started" at 5:01 AM on 2026-12-02, inside a charge that never paused: the
-    plug had not answered three ON commands in a row.
+    The plug is in the state it last confirmed: a command it agreed with, or
+    its own answer when that was the opposite of what was asked
+    (`reported_is_on`). A row whose command got no answer at all (the plug or
+    the network could not be reached) leaves the plug as it was, and a row
+    that sent none (a skipped tick) leaves everything as it was, a laundry
+    hold included. Counting such rows as "not charging" showed "Charge
+    finished" at 4:59 AM and "Charge started" at 5:01 AM on 2026-12-02, inside
+    a charge that never paused: the plug had not answered three ON commands.
     """
-    states, plug_on = [], False
+    states, state = [], "idle"
     for row in rows or []:
+        action = row.get("action")
         if str(row.get("reason") or "").startswith("LG "):
-            plug_on = False             # the interlock has the plug off
-            states.append("hold")
-            continue
-        if row.get("mode", "active") != "active":
-            plug_on = False             # nothing is switched outside active mode
-        elif row.get("executed") and row.get("action") in ("on", "off"):
-            plug_on = row["action"] == "on"
-        states.append("charging" if plug_on else "idle")
+            state = "hold"              # the interlock has the plug off
+        elif row.get("mode", "active") != "active":
+            state = "idle"              # nothing is switched outside active mode
+        elif action in ("on", "off"):
+            if row.get("executed"):
+                state = "charging" if action == "on" else "idle"
+            elif row.get("reported_is_on") is not None:
+                state = "charging" if row["reported_is_on"] else "idle"
+            elif state == "hold":
+                state = "idle"          # a plan was made, so the hold is over; the plug was off
+        states.append(state)
     return states
 
 
-def activity(rows, tz_offset_seconds: int) -> list[dict]:
-    """Collapse per-tick decisions (oldest first) into the moments something changed."""
+def activity(rows, tz_offset_seconds: int, since_ts: float | None = None) -> list[dict]:
+    """Collapse per-tick decisions (oldest first) into the moments something changed.
+
+    Give rows from before `since_ts` as well: only moments from `since_ts` on
+    are listed, and a charge or hold already under way then is measured from
+    its real start, not from the first row of the period.
+    """
     events: list[dict] = []
     previous = None
     run_start = None
@@ -188,6 +199,8 @@ def activity(rows, tz_offset_seconds: int) -> list[dict]:
             events.append({"ts": ts, "kind": "hold_start", "title": "Charging held for laundry",
                            "detail": "The plug stays off while the washer or dryer runs."})
         previous, run_start = kind, row
+    if since_ts is not None:
+        events = [event for event in events if event["ts"] >= since_ts]
     return list(reversed(events))[:MAX_ACTIVITY]
 
 
@@ -202,11 +215,11 @@ def _names(lg: dict, aliases: dict[str, str]) -> str:
 
 def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[dict],
              now: float, plan: dict, tz: int, aliases: dict[str, str],
-             charging: bool | None = None) -> dict:
+             charging: bool, until_ts: float | None = None) -> dict:
     """One sentence for "is it OK and what happens next", plus a supporting line.
 
-    `charging` is whether the plug is on by its last confirmed command (see
-    `shown_states`); left out, the latest decision alone decides.
+    `charging` is whether the plug is on by what it last confirmed (see
+    `shown_states`) and `until_ts` when the charge in progress is planned to end.
     """
     if decision is None or mode != "active":
         return {"state": "manual", "tone": "info",
@@ -257,14 +270,15 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
         return {"state": "hold", "tone": "alert" if reserve_risk else "warn",
                 "title": f"Grid charging is on hold while {names} {'run' if ' and ' in names or ',' in names else 'runs'}.",
                 "detail": " ".join(detail)}
-    confirmed_on = bool(decision.get("action") == "on" and decision.get("executed"))
-    if confirmed_on if charging is None else charging:
-        # With the latest command unanswered, the plan may hold nothing at
-        # "now": then there is no end time to give.
-        current = next((b for b in blocks if b["start"] <= now < b["end"]),
-                       blocks[0] if blocks and confirmed_on else None)
-        until = f" until {clock(current['end'], tz)}" if current else ""
+    if charging:
+        until = f" until {clock(until_ts, tz)}" if until_ts else ""
         rate = cost_module.rate_at(plan, now, tz)
+        if decision.get("action") == "off":
+            # The planner has stopped; the plug has not confirmed it. Giving
+            # the usual reason for charging here would invent one.
+            return {"state": "charging", "tone": "warn",
+                    "title": "Still charging: the plug has not confirmed the stop.",
+                    "detail": f"It is drawing at the {money(rate)} rate. The stop is sent again at the next check."}
         if rate > cheapest:
             # Say what the dearer rate is being paid for. It is the reserve
             # only if, left alone, the battery would fall below it before the
@@ -308,7 +322,8 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
 def build_overview(*, now: float, device_sn: str, decision: dict | None, snapshot: dict | None,
                    config: dict, cost_plan: dict, tz_offset_seconds: int,
                    decision_rows=None, hourly_rows=None, day_start: float,
-                   appliance_aliases: dict[str, str] | None = None) -> dict[str, Any]:
+                   appliance_aliases: dict[str, str] | None = None,
+                   activity_since: float | None = None) -> dict[str, Any]:
     snapshot = snapshot or {}
     aliases = appliance_aliases or {}
     tz = tz_offset_seconds
@@ -355,8 +370,15 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
     # unanswered command does not flip the headline, the widgets and the
     # lock-screen card for a few minutes.
     states = shown_states(decision_rows)
-    charging = (states[-1] == "charging" if states
-                else bool(decision and decision.get("action") == "on" and decision.get("executed")))
+    confirmed_on = bool(decision and decision.get("action") == "on" and decision.get("executed"))
+    charging = states[-1] == "charging" if states else confirmed_on
+    # When the charge in progress is planned to end: the block that holds
+    # "now", or the first block when the ON was confirmed a moment ahead of
+    # it. With the latest command unanswered the plan may hold nothing at
+    # "now", and then there is no end time to give.
+    current = next((b for b in blocks if b["start"] <= now < b["end"]),
+                   blocks[0] if blocks and confirmed_on else None)
+    charging_until = current["end"] if charging and current else None
 
     return {
         "device_sn": device_sn,
@@ -365,7 +387,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
         "mode": mode,
         "decided_at": (decision or {}).get("decided_at"),
         "headline": headline(mode=mode, decision=decision, snapshot=snapshot, blocks=blocks,
-                             now=now, plan=cost_plan, tz=tz, aliases=aliases, charging=charging),
+                             now=now, plan=cost_plan, tz=tz, aliases=aliases,
+                             charging=charging, until_ts=charging_until),
         "battery": {
             "soc_pct": soc,
             "capacity_wh": capacity,
@@ -375,6 +398,7 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
         "plan": {
             "blocks": blocks,
             "charging_now": charging,
+            "charging_until_ts": charging_until,
             "minutes": round(sum(b["end"] - max(b["start"], now) for b in blocks) / 60),
             "est_kwh": round(est_kwh, 1),
             "est_cost": round(est_cost, 2),
@@ -400,7 +424,7 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
                          for key in ("status", "waiting_on")},
         "projection": projection(snapshot, blocks, now, soc) if mode == "active" else [],
         "grid_today": grid_today(cost_plan, hourly_rows, day_start, tz),
-        "activity": activity(decision_rows, tz),
+        "activity": activity(decision_rows, tz, since_ts=activity_since),
         "config": {key: config.get(key) for key in (
             "target_sunrise_soc_pct", "reserve_soc_pct", "kasa_device_host",
             "ac_supply_limit_w", "lg_interlock_enabled", "max_charge_w")}

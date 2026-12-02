@@ -115,7 +115,12 @@ class AutomationTablesMixin:
                         current_soc_pct, predicted_sunrise_soc_pct,
                         target_sunrise_soc_pct, deficit_kwh,
                         window_start, window_end, sunrise_ts, cheapest_rate,
-                        narration, baseline_predicted_sunrise_soc_pct
+                        narration, baseline_predicted_sunrise_soc_pct,
+                        -- What the plug itself answered, for the rare row whose
+                        -- command it did not confirm (the saved inputs are only
+                        -- parsed for those rows).
+                        CASE WHEN executed = 0 AND action IN ('on', 'off') AND json_valid(input_snapshot_json)
+                             THEN json_extract(input_snapshot_json, '$.actuation.reported_is_on') END
                  FROM smart_charge_decisions"""
         clauses = []
         if device_sn:
@@ -138,7 +143,8 @@ class AutomationTablesMixin:
              "window_start": r[10], "window_end": r[11],
              "sunrise_ts": r[12], "cheapest_rate": r[13],
              "narration": r[14],
-             "baseline_predicted_sunrise_soc_pct": r[15]}
+             "baseline_predicted_sunrise_soc_pct": r[15],
+             "reported_is_on": None if r[16] is None else bool(r[16])}
             for r in rows
         ]
 
