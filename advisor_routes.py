@@ -383,6 +383,29 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-02T04:45:00+00:00",
+            "subsystem": "smart_charge",
+            "summary": (
+                "A STARTED CHARGE IS ONE RUN. Each replan sizes the plan "
+                "afresh, and for the block bought before midnight it took any "
+                "surplus from the front; with a charge already running that "
+                "meant plug OFF for a few minutes and ON again (on 19:29, off "
+                "19:59, on 20:09 on 1 Dec). Now, while a charge runs, a pause "
+                "shorter than 60 minutes is charged through and the same "
+                "minutes come off the end of the run instead (the overnight "
+                "block ends a little before sunrise). Reason text: 'staying on "
+                "through a pause shorter than an hour'. The 45-minute minimum "
+                "run now applies at every tariff and also once the target is "
+                "covered ('finishing the minimum run'); before, it applied "
+                "only in the cheapest tariff tier and ended as soon as the "
+                "forecast said covered. An appliance hold, the duration "
+                "budget, a full battery and minutes when the home takes the "
+                "whole outlet still stop a charge at once. Runs shorter than "
+                "45 minutes before this date are the old behaviour, except "
+                "those ended by the LG interlock, which can still happen."
+            ),
+        },
+        {
             "ts_iso": "2026-12-01T05:00:00+00:00",
             "subsystem": "forecast_health",
             "summary": (
