@@ -55,7 +55,13 @@ def _hours(forecast, now, sunrise):
             raise ValueError("Forecast does not continuously cover now through sunrise")
         if start < covered - 1 and covered > now:
             raise ValueError("Forecast intervals overlap")
-        start, end = max(covered, start), min(float(sunrise), end)
+        # Intervals follow one another without a gap. The forecaster reports
+        # an interval's length to six decimals, so the start worked out from
+        # it can land a millisecond or two past the point already covered;
+        # left there, the simulated path and the clock drift apart by more
+        # than SOC_EPSILON and a reserve check at a point inside the interval
+        # can fail by that hair.
+        start, end = covered, min(float(sunrise), end)
         result.append(
             {
                 **hour,
@@ -138,7 +144,10 @@ def build_schedule(
 
 def _overnight_start(sunrise, tz_offset_seconds):
     offset = _finite(tz_offset_seconds, minimum=-14 * 3600, maximum=14 * 3600)
-    return math.floor((sunrise + offset) / 86400) * 86400 - offset
+    start = math.floor((sunrise + offset) / 86400) * 86400 - offset
+    # A whole second stays an int, so a slot split at local midnight keeps
+    # integer edges like every other slot.
+    return int(start) if start == int(start) else start
 
 
 def _build_schedule(

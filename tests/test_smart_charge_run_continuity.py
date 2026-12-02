@@ -494,3 +494,14 @@ def test_minimum_run_on_a_battery_under_the_reserve_keeps_the_whole_plan(block):
     assert seconds(result["planned_intervals"]) == seconds(fresh["planned_intervals"]) > 15 * 3600
     assert result["scheduled_sunrise_soc_pct"] == fresh["scheduled_sunrise_soc_pct"] > 40
     assert result["scheduled_min_soc_pct"] == 5.2
+
+
+
+def test_a_pause_is_bridged_where_local_midnight_falls_inside_a_forecast_interval():
+    # A time zone on the half hour: the slot is split at local midnight, and
+    # that edge used to be a float, which the bridge could not count in steps.
+    inputs = evening(now="23:10:00", soc=63, tz_offset_seconds=5 * 3600 + 1800)
+    for soc in (60.9, 62.0, 63.0, 64.5):
+        result = build_schedule(**{**inputs, "current_soc_pct": soc}, charging_now=True)
+        assert result["action"] in ("on", "off")
+        assert all(isinstance(edge, int) for item in result["planned_intervals"] for edge in item.values())
