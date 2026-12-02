@@ -239,8 +239,26 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
         until = f" until {clock(current['end'], tz)}" if current else ""
         rate = cost_module.rate_at(plan, now, tz)
         if rate > cheapest:
+            # Say what the dearer rate is being paid for. It is the reserve
+            # only if, left alone, the battery would fall below it before the
+            # cheapest rate begins; otherwise it is the sunrise target (the
+            # usual case once the target is more than the cheap hours supply).
+            cheap_from = next((now + step * 900 for step in range(97)
+                               if cost_module.rate_at(plan, now + step * 900, tz) <= cheapest), now + 24 * HOUR_S)
+            before_cheap = [_num(hour.get("predicted_soc")) for hour in snapshot.get("baseline_forecast") or []
+                            if _num(hour.get("ts"), 0.0) - _num(hour.get("duration_h"), 1.0) * HOUR_S < cheap_from]
+            before_cheap = [level for level in before_cheap if level is not None]
+            if not before_cheap:        # no hourly path saved: go by where it would end the night
+                before_cheap = [level for level in [_num(decision.get("predicted_sunrise_soc_pct"))]
+                                if level is not None]
+            if before_cheap and min(before_cheap) < reserve:
+                why = f" to protect the {reserve:.0f}% reserve"
+            elif target is not None:
+                why = f" to reach {target:.0f}% by sunrise"
+            else:
+                why = ""
             return {"state": "charging_peak", "tone": "warn",
-                    "title": f"Charging now at the {money(rate)} rate to protect the {reserve:.0f}% reserve.",
+                    "title": f"Charging now at the {money(rate)} rate{why}.",
                     "detail": outlook()}
         return {"state": "charging", "tone": "ok",
                 "title": f"Charging from the grid at {money(rate)}{until}.",
