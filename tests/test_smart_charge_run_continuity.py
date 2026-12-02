@@ -8,7 +8,7 @@ import pytest
 
 from cost import rate_at
 from smart_charge import next_check_delay
-from smart_charge_schedule import MIN_PAUSE_S, TRIM_HEADROOM_PCT, build_schedule
+from smart_charge_schedule import MIN_CHARGE_BLOCK_S, MIN_PAUSE_S, TRIM_HEADROOM_PCT, build_schedule
 
 WINTER = {"type": "tou", "tou_rates": [
     {"start_hour": 16, "end_hour": 21, "rate": 0.43},
@@ -19,10 +19,14 @@ WINTER = {"type": "tou", "tou_rates": [
 TZ_OFFSET = -8 * 3600
 SUNRISE = int(datetime.fromisoformat("2026-12-02T07:00:00-08:00").timestamp())
 MIDNIGHT = SUNRISE - 7 * 3600
+BRIDGED = "charging now: staying on through a pause shorter than an hour"
+PROTECTING = "charging now: protecting reserve and sunrise target"
 
 
 def at(clock):
     """Epoch seconds of a wall-clock time on the evening of 1 December (or the morning after)."""
+    if "T" in clock:
+        return int(datetime.fromisoformat(clock).timestamp())
     day = "2026-12-02" if clock < "12" else "2026-12-01"
     return int(datetime.fromisoformat(f"{day}T{clock}-08:00").timestamp())
 
@@ -124,16 +128,6 @@ def test_a_pause_of_an_hour_or_more_is_still_taken(soc):
     assert result["plan_feasible"]
 
 
-def test_the_pause_limit_is_one_hour_to_the_second():
-    exactly = build_schedule(**evening(now="23:00:00", soc=78), charging_now=True)
-    assert exactly["action"] == "off" and exactly["planned_intervals"][0]["start"] == MIDNIGHT
-    just_under = build_schedule(**evening(now="23:00:01", soc=78), charging_now=True)
-    assert just_under["action"] == "on"
-    assert just_under["planned_intervals"][0]["start"] == at("23:00:01")
-    assert contiguous(just_under["planned_intervals"])
-    assert MIN_PAUSE_S == 3600
-
-
 @pytest.mark.parametrize("updates", [
     {"unavailable": True},
     {"charge_not_before_ts": at("20:09:17")},
@@ -142,12 +136,6 @@ def test_a_hold_stops_a_running_charge_whatever_the_plan_says(updates):
     result = build_schedule(**evening(**updates), charging_now=True)
     assert result["action"] == "off"
     assert not any(item["start"] <= at("19:59:17") < item["end"] for item in result["planned_intervals"])
-
-
-def test_a_hold_that_has_ended_no_longer_stops_the_bridge():
-    result = build_schedule(**evening(charge_not_before_ts=at("19:49:17")), charging_now=True)
-    assert result["action"] == "on"
-    assert "staying on through a pause" in result["reason"]
 
 
 def test_no_bridge_through_minutes_when_the_home_takes_the_whole_outlet():
@@ -243,3 +231,266 @@ def test_a_whole_evening_of_replans_is_one_run():
         result = build_schedule(**evening(now=start + tick, soc=soc), charging_now=tick > 0)
         assert result["action"] == "on", f"plug switched off {tick // 60} minutes into the run"
         soc += 0.24      # five minutes of charging, plus a little
+
+
+# Fails if: MIN_PAUSE_S = 31, 59, 61 or 90 minutes; ">" for ">=" in the pause comparison
+@pytest.mark.parametrize("now, action", [
+    ("2026-12-01T23:00:00-08:00", "off"),      # the plan resumes at midnight: a pause of exactly an hour is taken
+    ("2026-12-01T23:00:01-08:00", "on"),       # one second less is charged through
+])
+def test_the_pause_limit_is_exactly_one_hour(now, action):
+    inputs = evening(now=now, soc=76)
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == action
+    if action == "off":
+        assert result["planned_intervals"][0]["start"] == MIDNIGHT
+    else:
+        assert BRIDGED in result["reason"] and contiguous(result["planned_intervals"])
+
+
+# Fails if: bridge skipped whenever charge_not_before_ts is set, even one already past
+@pytest.mark.parametrize("seconds_ago", [600, 0])
+def test_a_hold_that_has_ended_does_not_stop_the_bridge(seconds_ago):
+    now = evening()["now"]
+    result = build_schedule(**evening(charge_not_before_ts=now - seconds_ago), charging_now=True)
+    assert result["action"] == "on"
+    assert BRIDGED in result["reason"] and contiguous(result["planned_intervals"])
+
+
+# Fails if: blocked() consulted only for gaps after "now"
+def test_no_bridge_when_the_home_takes_the_whole_outlet_from_now():
+    inputs = evening()
+    for hour in inputs["forecast"]["forecast"][:2]:           # 19:59:17 to 20:14:18
+        hour["output_w"] = 1500
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "off"
+    assert result["planned_intervals"][0]["start"] == inputs["now"] + 901
+
+
+# Fails if: ">" for ">=" in blocked()
+def test_a_home_load_equal_to_the_outlet_limit_blocks_the_bridge_too():
+    inputs = evening()
+    inputs["forecast"]["forecast"][1]["output_w"] = inputs["forecast"]["ac_supply_limit_w"]    # 20:00 to 20:14
+    result = build_schedule(**inputs, charging_now=True)
+    blocked_from, blocked_to = inputs["now"] + 43, inputs["now"] + 901
+    assert not any(item["start"] < blocked_to and item["end"] > blocked_from
+                   for item in result["planned_intervals"])
+
+
+# Fails if: blocked() not gated on the bypass flag (TypeError: output_w compared with None)
+def test_a_pause_is_bridged_on_a_unit_without_bypass():
+    inputs = evening(soc=66)
+    inputs["forecast"]["ac_input_excludes_load"] = False
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "on"
+    assert BRIDGED in result["reason"] and contiguous(result["planned_intervals"])
+
+
+# Fails if: only the gap at "now" is filled; "bridged" set when only a later gap was filled;
+#           the fill left out of the run
+def test_a_short_pause_later_in_the_run_is_filled_without_the_bridge_wording():
+    # 20:29:17, an hour into the run: the plan sized afresh charges ten minutes, pauses five
+    # (20:39:17 to 20:44:18) and carries on.
+    inputs = evening(now="2026-12-01T20:29:17-08:00", soc=53.88)
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "on"
+    assert contiguous(result["planned_intervals"])
+    assert result["planned_intervals"][-1]["end"] == SUNRISE - 300
+    assert PROTECTING in result["reason"]
+
+
+# Fails if: the cut may take one step, or an hour, more than the bridge added
+def test_no_more_comes_off_the_end_than_the_bridge_added():
+    # 19:55:10 with the battery a little ahead: the plan sized afresh starts at 20:15:00, so the
+    # bridge adds 1,190 seconds. Three whole steps come off the end, never four.
+    inputs = evening(now="2026-12-01T19:55:10-08:00", soc=53.76)
+    result = build_schedule(**inputs, charging_now=True)
+    intervals = result["planned_intervals"]
+    assert intervals[0]["start"] == inputs["now"] and contiguous(intervals)
+    assert intervals[-1]["end"] == SUNRISE - 900
+
+
+# Fails if: forced budget cut rounded down
+def test_a_fractional_budget_is_not_exceeded_by_the_bridge():
+    inputs = evening(budget_seconds=39240.5)
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "on" and contiguous(result["planned_intervals"])
+    assert seconds(result["planned_intervals"]) <= 39240.5
+
+
+def later_block(**updates):
+    """The incident evening with the home taking the whole outlet from 22:00 to 23:00: the run in
+    progress ends at 22:00 and a second block follows it."""
+    inputs = evening(**updates)
+    for hour in inputs["forecast"]["forecast"]:
+        if hour["ts"] == at("2026-12-01T23:00:00-08:00"):
+            hour["output_w"] = 1500
+    return inputs
+
+
+# Fails if: cut() drops the intervals planned after the run
+def test_charging_planned_after_the_run_survives_the_bridge():
+    result = build_schedule(**later_block(soc=57.75), charging_now=True)
+    intervals = result["planned_intervals"]
+    assert result["action"] == "on" and result["plan_feasible"]
+    assert BRIDGED in result["reason"]
+    assert any(item["start"] == at("2026-12-01T23:00:00-08:00") for item in intervals)
+    assert intervals[-1]["end"] == SUNRISE
+
+
+# Fails if: the budget cap counts only the run in progress, not the block after it
+def test_the_budget_cap_counts_charging_after_the_run_too():
+    result = build_schedule(**later_block(budget_seconds=10 * 3600), charging_now=True)
+    assert result["action"] == "on"
+    assert seconds(result["planned_intervals"]) <= 10 * 3600
+
+
+# Fails if: the reported path not projected again after the bridge
+def test_the_reported_path_includes_the_bridged_minutes():
+    inputs = evening()
+    result = build_schedule(**inputs, charging_now=True)
+    # The plug stays on, so the level never drops below where it is now.
+    assert result["scheduled_min_soc_pct"] == round(inputs["current_soc_pct"], 1)
+    assert result["scheduled_trajectory"][0]["soc"] >= round(inputs["current_soc_pct"], 1)
+
+
+# Fails if: the cut checks the sunrise level only, not the reserve path
+def test_nothing_comes_off_the_end_that_the_reserve_needs():
+    # A 5 kWh battery with a 40% reserve, 21:15: the run ends at 22:45 and the next block starts
+    # at midnight; between them the level sits just above the reserve.
+    inputs = evening(now="2026-12-01T21:15:27-08:00", soc=52.29, target=90, reserve=40)
+    inputs["capacity_wh"] = 5040
+    inputs["forecast"]["ac_input_excludes_load"] = False
+    loads = [880, 400, 880, 400, 880, 880, 400, 400, 880, 400, 400]
+    assert len(loads) == len(inputs["forecast"]["forecast"])
+    for hour, load in zip(inputs["forecast"]["forecast"], loads, strict=True):
+        hour.update(load_w=load, output_w=200)
+    result = build_schedule(**inputs, charging_now=True)
+    assert result["action"] == "on" and result["plan_feasible"]
+    assert result["scheduled_min_soc_pct"] >= 40
+    assert "overnight preference relaxed" not in result["reason"]
+    assert {"start": at("2026-12-01T22:00:00-08:00"), "end": at("2026-12-01T22:10:00-08:00")} in result["planned_intervals"]
+
+
+# Fails if: the full-battery check ignores the charge ceiling
+def test_minimum_run_ends_at_the_charge_ceiling():
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=86)
+    inputs["forecast"]["charge_ceiling_pct"] = 86.0
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + 600)
+    assert result["action"] == "off" and not result["planned_intervals"]
+
+
+# Fails if: the full-battery check off by a point
+def test_minimum_run_holds_just_below_full():
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=99.5)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + 600)
+    assert result["planned_intervals"] == [{"start": inputs["now"], "end": inputs["now"] + 600}]
+
+
+# Fails if: an expired minimum block still counts as a minimum run
+@pytest.mark.parametrize("expired_for", [60, 0])
+def test_an_expired_minimum_block_no_longer_holds_a_covered_run(expired_for):
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=86)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] - expired_for,
+                            committed_until_ts=inputs["now"] + 600)
+    assert result["action"] == "off" and result["retained_charge_until_ts"] is None
+
+
+# Fails if: the minimum run ignores what is left of the budget
+def test_minimum_run_is_cut_to_the_budget_that_is_left():
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=86, budget_seconds=240)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + 600)
+    assert result["planned_intervals"] == [{"start": inputs["now"], "end": inputs["now"] + 240}]
+
+
+# Fails if: "finishing the minimum run" shown when other intervals exist; held_past_cover always true
+@pytest.mark.parametrize("soc, block", [(84.4, 120), (84.0, 900)])
+def test_minimum_run_wording_only_when_covered_and_nothing_else_is_planned(soc, block):
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=soc)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + block)
+    assert result["action"] == "on"
+    assert PROTECTING in result["reason"]
+
+
+# Fails if: the minimum block does not extend a shorter committed interval
+def test_minimum_block_outlasts_a_shorter_committed_interval():
+    inputs = evening(now="2026-12-02T05:30:00-08:00", soc=86)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + 600,
+                            committed_until_ts=inputs["now"] + 120)
+    assert result["planned_intervals"] == [{"start": inputs["now"], "end": inputs["now"] + 600}]
+
+
+# Fails if: no bridge when a minimum block or a committed interval is passed (what server.py passes
+#           while a run is young); only the gap at "now" filled
+def test_a_whole_evening_with_the_servers_inputs_is_one_run_and_plans_no_short_pause():
+    # test_a_whole_evening_of_replans_is_one_run, called the way server.py calls the planner:
+    # min_block_until_ts is the first ON plus the minimum block while that is ahead, and
+    # committed_until_ts the end of the previous plan's interval that holds "now".
+    start = at("2026-12-01T19:29:17-08:00")
+    soc, previous, previous_now = 51.0, None, None
+    for tick in range(0, MIDNIGHT - start, 300):
+        now = start + tick
+        inputs = evening(now=now, soc=soc)
+        extra = {}
+        if tick > 0:
+            extra["charging_now"] = True
+            if start + MIN_CHARGE_BLOCK_S > now:
+                extra["min_block_until_ts"] = start + MIN_CHARGE_BLOCK_S
+            for item in previous["planned_intervals"]:
+                if item["start"] <= previous_now <= now < item["end"] and item["end"] - item["start"] <= 3600:
+                    extra["committed_until_ts"] = item["end"]
+                    break
+        result = build_schedule(**inputs, **extra)
+        assert result["action"] == "on", f"plug switched off {tick // 60} minutes into the run"
+        if tick > 0:
+            pauses = [later["start"] - earlier["end"] for earlier, later in pairwise(result["planned_intervals"])]
+            assert not [pause for pause in pauses if 0 < pause < 3600], \
+                f"a pause under an hour is planned {tick // 60} minutes into the run"
+        previous, previous_now = result, now
+        soc += 0.24
+
+
+# Fails if: the cut keeps an empty piece when it ends exactly on an interval boundary
+def test_a_cut_that_ends_on_an_interval_boundary_leaves_no_empty_interval():
+    # 23:47 with the overnight block due at midnight: 780 seconds are bridged and two steps come
+    # off the end, which was 05:10, so the cut ends exactly where the last hour starts.
+    inputs = evening(now="2026-12-01T23:47:00-08:00", soc=73.5)
+    result = build_schedule(**inputs, charging_now=True)
+    intervals = result["planned_intervals"]
+    assert intervals[0]["start"] == inputs["now"] and contiguous(intervals)
+    assert intervals[-1] == {"start": SUNRISE - 3 * 3600, "end": SUNRISE - 2 * 3600}      # 04:00 to 05:00
+    assert all(item["end"] > item["start"] for item in intervals)
+
+
+def test_one_second_short_of_budget_at_an_hour_boundary_is_not_planned_every_second():
+    # 22:00:00, nine hours to sunrise, and a budget 0.4 s short of that. The
+    # missing second opened a hole at "now"; filled as an interval of its own
+    # it ended one second later, and so did the next plan, until midnight.
+    inputs = evening(now="22:00:00", soc=30, budget_seconds=9 * 3600 - 0.4)
+    result = build_schedule(**inputs, charging_now=True)
+    intervals = result["planned_intervals"]
+    assert result["action"] == "on" and contiguous(intervals)
+    assert intervals[0] == {"start": inputs["now"], "end": inputs["now"] + 901}
+    assert seconds(intervals) <= inputs["budget_seconds"]
+    plan = SimpleNamespace(planned_intervals=intervals, action="on", decided_at=inputs["now"],
+                           remaining_charge_seconds=inputs["budget_seconds"])
+    assert next_check_delay([plan], now=inputs["now"]) == 300
+
+
+@pytest.mark.parametrize("block", [300, 1500])
+def test_minimum_run_on_a_battery_under_the_reserve_keeps_the_whole_plan(block):
+    # The forecaster reports an interval's length to six decimals, so its
+    # simulated end and its clock end differ by a millisecond or two. Checked
+    # at the end of the minimum run against a best path with no point there,
+    # that read as a reserve breach nothing could repair: the plan shrank to
+    # the minimum run and showed 0% at sunrise.
+    inputs = evening(now="15:19:59", soc=5.2, reserve=10, target=50)
+    hours = inputs["forecast"]["forecast"]
+    first = {**hours[1], "duration_h": round((hours[1]["ts"] - inputs["now"]) / 3600, 6)}
+    inputs["forecast"]["forecast"] = [first, *hours[2:]]
+    fresh = build_schedule(**inputs, charging_now=True)
+    result = build_schedule(**inputs, charging_now=True, min_block_until_ts=inputs["now"] + block)
+    assert result["action"] == "on"
+    assert seconds(result["planned_intervals"]) == seconds(fresh["planned_intervals"]) > 15 * 3600
+    assert result["scheduled_sunrise_soc_pct"] == fresh["scheduled_sunrise_soc_pct"] > 40
+    assert result["scheduled_min_soc_pct"] == 5.2

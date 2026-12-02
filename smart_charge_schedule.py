@@ -327,6 +327,14 @@ def _build_schedule(
                         else:
                             slot["start"] = end
                         trace = project(selected)
+                        # The path is checked against the best achievable one
+                        # point by point. Without a point of its own at the
+                        # end of this interval, the achievable level there is
+                        # read off between two others and can come out a hair
+                        # higher. On a battery under the reserve that read as
+                        # a breach no later slot could repair, and the plan
+                        # shrank to this interval alone (0% at sunrise shown).
+                        ideal = project([retained_interval, *(slots[item] for item in unused)])
                     break
     while unused and remaining >= 1:
         breach = violation(trace)
