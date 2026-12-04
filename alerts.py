@@ -66,6 +66,8 @@ RULES: dict[str, tuple[str, dict[str, Any]]] = {
     "offline": ("Lost contact with the battery", {"enabled": True, "after_min": 15}),
     "backup_failed": ("Backup failed", {"enabled": True}),
     "forecast_drift": ("Forecast has been off for several days", {"enabled": True}),
+    "full_charge_done": ("Full charge done", {"enabled": True}),
+    "full_charge_failed": ("Full charge could not reach 100%", {"enabled": True}),
 }
 OPTION_RANGES = {"threshold_pct": (5, 95), "after_min": (1, 1440)}
 
@@ -274,7 +276,30 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
             # Nothing to act on at night; one alert per episode.
             priority="low", page="history")
 
+    # Periodic full charge (full_charge.py): `done_ts` is set by the caller
+    # while a finished one is recent; each full charge alerts once.
+    full = facts.get("full_charge") or {}
+    if on("full_charge_done") and full.get("done_ts"):
+        found["full_charge_done"] = Alert(
+            "full_charge_done", "Full charge done",
+            "The battery reached 100%, so the packs could balance.",
+            priority="low", page="charging", key=str(int(full["done_ts"])))
+    if on("full_charge_failed") and full.get("enabled") and full.get("state") == "could_not_finish":
+        found["full_charge_failed"] = Alert(
+            "full_charge_failed", "Full charge could not reach 100%",
+            _sentence(full.get("reason")) or "The battery did not reach 100%.",
+            page="charging", key=str(int(full["failed_ts"])) if full.get("failed_ts") else "not_possible")
+
     return found
+
+
+def _sentence(text: Any) -> str:
+    """A plan reason as a sentence: first letter up, a full stop at the end."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text.endswith(".") else text + "."
 
 
 def step(memory: dict[str, dict], current: dict[str, Alert], now: float) -> list[Alert]:

@@ -820,7 +820,7 @@ async def test_a_card_update_that_did_not_reach_the_phone_is_sent_again(client, 
 def test_alert_facts_come_from_the_live_status(client, app):
     facts = app._alert_facts(app.api_app_summary())
     assert set(facts) == {"soc_pct", "headline", "connection", "laundry", "watchdog", "backup_last_run",
-                          "forecast_health"}
+                          "forecast_health", "full_charge"}
     assert facts["laundry"] == {"blocked": False}
 
 

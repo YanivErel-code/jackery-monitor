@@ -40,6 +40,7 @@ def isolated_data(tmp_path, monkeypatch):
     monkeypatch.setenv("JACKERY_APNS_FILE",            str(data / "apns.json"))
     monkeypatch.setenv("JACKERY_APP_DEVICES_FILE",     str(data / "app-devices.json"))
     monkeypatch.setenv("JACKERY_SMART_CHARGE_FILE",    str(data / "smart_charge.json"))
+    monkeypatch.setenv("JACKERY_FULL_CHARGE_STATE_FILE", str(data / "full_charge_state.json"))
     monkeypatch.setenv("JACKERY_LG_THINQ_CREDS_FILE",  str(data / "lg-thinq-creds.json"))
     monkeypatch.setenv("JACKERY_CLAUDE_KEY_FILE",      str(data / ".claude-key"))
     # Force module-level path constants to re-read the env vars by reloading.

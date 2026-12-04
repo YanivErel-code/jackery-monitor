@@ -215,12 +215,15 @@ def _names(lg: dict, aliases: dict[str, str]) -> str:
 
 def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[dict],
              now: float, plan: dict, tz: int, aliases: dict[str, str],
-             charging: bool, until_ts: float | None = None) -> dict:
+             charging: bool, until_ts: float | None = None,
+             full_charge: dict | None = None) -> dict:
     """One sentence for "is it OK and what happens next", plus a supporting line.
 
     `charging` is whether the plug is on by what it last confirmed (see
     `shown_states`) and `until_ts` when the charge in progress is planned to end.
+    `full_charge` is the periodic full charge's status (full_charge.public).
     """
+    full = full_charge or {}
     if decision is None or mode != "active":
         return {"state": "manual", "tone": "info",
                 "title": "Automatic charging is off.",
@@ -270,6 +273,15 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
         return {"state": "hold", "tone": "alert" if reserve_risk else "warn",
                 "title": f"Grid charging is on hold while {names} {'run' if ' and ' in names or ',' in names else 'runs'}.",
                 "detail": " ".join(detail)}
+    if charging and full.get("state") == "charging" and decision.get("action") == "on":
+        # One long run to 100% at whatever the rate is: the rate is named,
+        # but it is the point of the charge, not a warning.
+        rate = cost_module.rate_at(plan, now, tz)
+        until = f", until about {clock(until_ts, tz)}" if until_ts else ""
+        return {"state": "charging", "tone": "ok",
+                "title": "Charging to 100% to balance the packs.",
+                "detail": f"Charging from the grid at {money(rate)}{until}. It stops as soon as "
+                          "the battery is full."}
     if charging:
         until = f" until {clock(until_ts, tz)}" if until_ts else ""
         rate = cost_module.rate_at(plan, now, tz)
@@ -308,6 +320,17 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
     if tone == "ok" and target is not None and sunrise_soc is not None and sunrise_soc < target - 1:
         tone = "warn"
     extra = f" The plan cannot keep the {reserve:.0f}% reserve." if reserve_risk else ""
+    if full.get("state") == "waiting_for_sun" and full.get("sun_ts"):
+        day = datetime.fromtimestamp(full["sun_ts"] + tz, tz=timezone.utc).strftime("%A")
+        extra += f" Full charge due: waiting for the sun on {day}."
+    starts = _num(full.get("starts_ts"))
+    if (blocks and full.get("state") == "scheduled" and starts is not None
+            and blocks[0]["start"] >= starts - MERGE_GAP_S):
+        return {"state": "scheduled", "tone": tone,
+                "title": f"Not charging. Charging to 100% starts at {clock(blocks[0]['start'], tz)}.",
+                "detail": "One long charge so the packs balance"
+                          + (f", about {_num(full.get('estimate_h')):.0f} h." if _num(full.get("estimate_h")) else ".")
+                          + extra}
     if blocks:
         return {"state": "scheduled", "tone": tone,
                 "title": f"Not charging. Next charge starts at {clock(blocks[0]['start'], tz)}.",
@@ -319,11 +342,26 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
             "title": "No grid charging needed.", "detail": detail + extra}
 
 
+FULL_CHARGE_KEYS = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state",
+                    "starts_ts", "estimate_h", "reason", "sun_ts", "failed_ts")
+
+
+def merge_activity(events: list[dict], extra, since_ts: float | None) -> list[dict]:
+    """The change list with other moments (full charges) added, newest first."""
+    more = [event for event in extra or []
+            if _num(event.get("ts")) is not None and (since_ts is None or event["ts"] >= since_ts)]
+    if not more:
+        return events
+    return sorted([*events, *more], key=lambda event: -event["ts"])[:MAX_ACTIVITY]
+
+
 def build_overview(*, now: float, device_sn: str, decision: dict | None, snapshot: dict | None,
                    config: dict, cost_plan: dict, tz_offset_seconds: int,
                    decision_rows=None, hourly_rows=None, day_start: float,
                    appliance_aliases: dict[str, str] | None = None,
-                   activity_since: float | None = None) -> dict[str, Any]:
+                   activity_since: float | None = None,
+                   full_charge: dict | None = None,
+                   full_charge_events=None) -> dict[str, Any]:
     snapshot = snapshot or {}
     aliases = appliance_aliases or {}
     tz = tz_offset_seconds
@@ -388,7 +426,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
         "decided_at": (decision or {}).get("decided_at"),
         "headline": headline(mode=mode, decision=decision, snapshot=snapshot, blocks=blocks,
                              now=now, plan=cost_plan, tz=tz, aliases=aliases,
-                             charging=charging, until_ts=charging_until),
+                             charging=charging, until_ts=charging_until,
+                             full_charge=full_charge),
         "battery": {
             "soc_pct": soc,
             "capacity_wh": capacity,
@@ -409,6 +448,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
             "no_charge_min_soc_pct": no_charge_low,
             "feasible": proj.get("plan_feasible"),
             "warnings": list(proj.get("warnings") or []),
+            "full_charge": ({key: full_charge.get(key) for key in FULL_CHARGE_KEYS}
+                            if full_charge else None),
         },
         "rates": rate_segments(cost_plan, now - RATE_LOOKBACK_HOURS * HOUR_S,
                                RATE_LOOKBACK_HOURS + 24, tz),
@@ -424,7 +465,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
                          for key in ("status", "waiting_on")},
         "projection": projection(snapshot, blocks, now, soc) if mode == "active" else [],
         "grid_today": grid_today(cost_plan, hourly_rows, day_start, tz),
-        "activity": activity(decision_rows, tz, since_ts=activity_since),
+        "activity": merge_activity(activity(decision_rows, tz, since_ts=activity_since),
+                                   full_charge_events, activity_since),
         "config": {key: config.get(key) for key in (
             "target_sunrise_soc_pct", "reserve_soc_pct", "kasa_device_host",
             "ac_supply_limit_w", "lg_interlock_enabled", "max_charge_w")}
