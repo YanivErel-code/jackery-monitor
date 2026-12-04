@@ -7,6 +7,7 @@
   const { $, el, num, pct, getJson, deviceSn } = window.V2;
 
   let smart = null;      // config as the server last returned it
+  let smartFull = null;  // where the periodic full charge stands
   let solar = null;
   let plugs = [];
   let appliances = [];
@@ -73,6 +74,7 @@
         const n = Number(input.value);
         if (!isFinite(n)) throw new Error(spec.label + ' needs a number');
         if ((spec.min != null && n < spec.min) || (spec.max != null && n > spec.max)) throw new Error(spec.label + ' must be between ' + spec.min + ' and ' + spec.max);
+        if (spec.whole && !Number.isInteger(n)) throw new Error(spec.label + ' must be a whole number');
         out[spec.key] = spec.scale ? Math.round(n * spec.scale) : n;
       }
     }
@@ -92,7 +94,53 @@
     { key: 'claude_enabled', type: 'check', label: 'AI explanation on each decision', hint: 'Uses the AI provider chosen in Settings.' },
     { key: 'lg_interlock_enabled', type: 'check', label: 'Hold charging during laundry', hint: 'Keeps the charger off while a chosen washer or dryer is running.' },
     { key: 'lg_manual_hold', type: 'check', label: 'Hold charging now', hint: 'A manual hold. Charging stays off until you turn this off.' },
+    { key: 'full_charge_enabled', type: 'check', label: 'Charge to 100% regularly', hint: 'Lets the battery reach 100% now and then so the packs balance. Solar counts; the grid finishes it when the sun can\'t, in one long charge. The car is not charged from excess solar while it is due.' },
+    { key: 'full_charge_every_months', label: 'Full charge every', unit: 'months', min: 1, max: 12, whole: true },
   ].map((s) => ({ ...s, form: 'smart' }));
+
+  // ---------- periodic full charge: the line under the form ----------
+  // Pure (tested in tests/dashboard_full_charge.test.js). `fc` is the
+  // server's full_charge status; dates are the device's local time.
+  function fullChargeLine(fc, tzOffset) {
+    if (!fc) return '';
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const at = (ts) => new Date((ts + (tzOffset || 0)) * 1000);
+    const date = (ts) => MONTHS[at(ts).getUTCMonth()] + ' ' + at(ts).getUTCDate();
+    const time = (ts) => {
+      const d = at(ts), h = d.getUTCHours(), m = d.getUTCMinutes();
+      return (h % 12 || 12) + (m ? ':' + String(m).padStart(2, '0') : '') + (h < 12 ? ' AM' : ' PM');
+    };
+    const hours = (h) => (h >= 10 ? Math.round(h) : Math.round(h * 10) / 10) + ' h';
+    const sentence = (text) => { const t = String(text || '').trim(); return t ? t[0].toUpperCase() + t.slice(1) + (t.endsWith('.') ? '' : '.') : ''; };
+    const last = fc.last_full_ts ? 'Last full charge: ' + date(fc.last_full_ts) + '.' : '';
+    if (!fc.enabled) return last || 'No full charge in the recorded history: due as soon as this is on.';
+    if (fc.state === 'could_not_finish') {
+      return fc.failed_ts && fc.due_ts
+        ? 'Full charge stopped: could not reach 100%. Trying again on ' + date(fc.due_ts) + '.'
+        : sentence(fc.reason) || 'The battery cannot reach 100% at the moment.';
+    }
+    if (fc.due) {
+      if (fc.state === 'waiting_for_sun') {
+        return fc.sun_ts ? 'Due now: waiting for the sun on ' + DAYS[at(fc.sun_ts).getUTCDay()] + '.'
+          : 'Due now: waiting for the sun, as grid charging is not on.';
+      }
+      if ((fc.state === 'scheduled' || fc.state === 'charging') && fc.starts_ts) {
+        return 'Due now: charging to 100% from ' + time(fc.starts_ts) + (fc.estimate_h ? ', about ' + hours(fc.estimate_h) : '') + '.';
+      }
+      return 'Due now: the start time is set at the next plan check.';
+    }
+    if (!fc.last_full_ts) return 'No full charge in the recorded history: due as soon as this is on.';
+    return last + (fc.due_ts ? ' Next due: ' + date(fc.due_ts) + '.' : '');
+  }
+
+  // The excess-solar status line names a full charge that holds the car off.
+  function solarHoldText(fc) {
+    if (!fc || !fc.enabled || !fc.due || !['waiting_for_sun', 'scheduled', 'charging'].includes(fc.state)) return '';
+    return fc.state === 'charging'
+      ? 'Car charging is held off: the battery is charging to 100% so the packs balance.'
+      : 'Car charging is held off until the battery reaches 100%: a full charge is due.';
+  }
 
   function renderSmart() {
     const box = $('smart-form');
@@ -108,6 +156,7 @@
       })));
     box.replaceChildren(...SMART.map((s) => control(s, smart[s.key])), list);
     $('smart-rate').textContent = num(smart.max_charge_w) != null ? 'Measured charging power: ' + Math.round(smart.max_charge_w).toLocaleString('en-US') + ' W (learned automatically).' : '';
+    $('smart-full').textContent = fullChargeLine(smartFull, window.V2.tz());
   }
   async function saveSmart() {
     let edits;
@@ -122,7 +171,7 @@
       const clash = j.conflicting_rules || [];
       return clash.length ? 'Saved. Note: ' + clash.length + ' battery rule(s) also switch this plug and may fight the plan.' : 'Saved.';
     });
-    if (out) { smart = out.config; renderSmart(); }
+    if (out) { smart = out.config; smartFull = out.full_charge || null; renderSmart(); }
   }
 
   // ---------- excess solar ----------
@@ -159,7 +208,8 @@
     $('solar-form').replaceChildren(...main.map((s) => control(s, solar[s.key])), more);
     if (statusPayload) {
       const last = (statusPayload.recent_decisions || [])[0];
-      $('solar-status').textContent = 'Plug is ' + (statusPayload.runtime?.plug_is_on ? 'on' : 'off') + ' · ' +
+      const held = solarHoldText(statusPayload.full_charge);
+      $('solar-status').textContent = (held ? held + ' ' : '') + 'Plug is ' + (statusPayload.runtime?.plug_is_on ? 'on' : 'off') + ' · ' +
         ((statusPayload.diverted_wh_today || 0) / 1000).toFixed(1) + ' kWh diverted today' + (last ? ' · Latest: ' + last.reason : '');
     }
   }
@@ -343,7 +393,7 @@
       appliances = j.devices || [];
       renderSmart();
     }).catch(() => {});
-    getJson('/api/smart_charge/config' + q()).then((j) => { smart = j.config; renderSmart(); renderPlugs(); }).catch((e) => say('smart-msg', 'Could not load: ' + e.message, 'bad'));
+    getJson('/api/smart_charge/config' + q()).then((j) => { smart = j.config; smartFull = j.full_charge || null; renderSmart(); renderPlugs(); }).catch((e) => say('smart-msg', 'Could not load: ' + e.message, 'bad'));
     getJson('/api/solar_charge/status' + q()).then((j) => { solar = j.config; renderSolar(j); renderPlugs(); }).catch((e) => say('solar-msg', 'Could not load: ' + e.message, 'bad'));
     loadPlugs(); loadAccount(); loadRules(); loadInsights(); pollReview();
   }

@@ -331,6 +331,21 @@
     drawCharts();
   }
 
+  // The "Next charge" card when it is the periodic full charge to 100%:
+  // { title, note } or null. Pure (tests/dashboard_full_charge.test.js).
+  function fullChargeNext(p, clock) {
+    const fc = p.full_charge, next = p.blocks[0];
+    if (!fc) return null;
+    const note = 'One long charge to 100% so the packs balance; it stops when the battery is full.';
+    if (fc.state === 'charging' && p.charging_now) {
+      return { title: 'Charging to 100% now' + (p.charging_until_ts ? ', until about ' + clock(p.charging_until_ts) : ''), note };
+    }
+    if (fc.state === 'scheduled' && fc.starts_ts && next && next.start >= fc.starts_ts - 90) {
+      return { title: 'Charging to 100% from ' + clock(fc.starts_ts), note };
+    }
+    return null;
+  }
+
   function renderCharging(o) {
     const p = o.plan, next = p.blocks[0];
     $('charging-sub').textContent = o.mode === 'active'
@@ -342,6 +357,11 @@
     $('next-detail').textContent = p.minutes
       ? (p.minutes / 60).toFixed(1) + ' hours planned' + more + '. About ' + p.est_kwh + ' kWh, about ' + usd(p.est_cost) + '.'
       : '';
+    const full = fullChargeNext(p, clock);
+    if (full) {
+      $('next-title').textContent = full.title;
+      $('next-detail').textContent = full.note + ($('next-detail').textContent ? ' ' + $('next-detail').textContent : '');
+    }
     $('stat-now').textContent = pct(o.battery.soc_pct);
     // The card reads as before and after: how low the battery would get
     // without this charge, and where the charge leaves it at sunrise.

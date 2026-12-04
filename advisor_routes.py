@@ -383,6 +383,36 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-04T22:00:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE (full_charge.py), off by default: "
+                "smart-charge config full_charge_enabled and "
+                "full_charge_every_months (1-12, default 3). The battery "
+                "counts as full when the main unit AND every pack that "
+                "reported within 10 minutes read 100% (main alone is not "
+                "full), or when, with the smart-charge plug on, main and "
+                "every pack stay at 99% or more while AC input is under 50 W "
+                "for 20 minutes. Due at the last full + N calendar months in "
+                "the device's time zone. While due: excess-solar diversion "
+                "is held OFF through the balance window, with reasons "
+                "starting 'full charge'; if the no-grid forecast reaches 100% "
+                "within 36 h the plan waits for the sun, otherwise ONE grid "
+                "run from 'now' or from (next sunrise - estimate) charges "
+                "until full, outside max_on_duration_minutes (and the "
+                "budget then counts from that run's end). Decision reasons "
+                "start 'full charge:' while it has the plug; a laundry or "
+                "manual hold still pauses it. A run that lasts 36 h or 1.5x "
+                "its estimate without full stops ('could not reach 100%') "
+                "and is retried 7 days later; a learned charge ceiling under "
+                "100% means it is not started. Decision snapshots carry a "
+                "full_charge block. Long ON runs and grid charging at peak "
+                "rates during a full charge are this feature, not a planner "
+                "fault; car-diversion OFF decisions naming 'full charge' are "
+                "deliberate."
+            ),
+        },
+        {
             "ts_iso": "2026-12-02T06:20:00+00:00",
             "subsystem": "smart_charge",
             "summary": (
