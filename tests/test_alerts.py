@@ -503,3 +503,42 @@ def test_forecast_drift_alerts_quietly_once_per_episode():
     assert (found.title, found.priority, found.page, found.key) == (
         "Forecast running too high", "low", "history", "")
     assert "forecast_drift" not in alerts.conditions({"forecast_health": {"status": "ok"}}, config)
+
+
+# ---- periodic full charge ----
+
+def test_full_charge_done_is_a_quiet_alert_once_per_full_charge(config):
+    full = {"enabled": True, "state": "idle", "done_ts": 1_800_000_000}
+    found = alerts.conditions(_facts(full_charge=full), config)
+    assert list(found) == ["full_charge_done"]
+    assert found["full_charge_done"].priority == "low" and found["full_charge_done"].key == "1800000000"
+    assert found["full_charge_done"].title == "Full charge done"
+    memory = {}
+    assert [a.rule for a in alerts.step(memory, found, 0)] == ["full_charge_done"]
+    assert alerts.step(memory, alerts.conditions(_facts(full_charge=full), config), 60) == []
+    later = {**full, "done_ts": 1_808_000_000}
+    assert [a.rule for a in alerts.step(memory, alerts.conditions(_facts(full_charge=later), config), 120)] == [
+        "full_charge_done"]
+    assert alerts.conditions(_facts(full_charge={**full, "done_ts": None}), config) == {}
+
+
+def test_full_charge_that_could_not_reach_100_is_a_default_alert(config):
+    full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1_800_000_000,
+            "reason": "full charge stopped: could not reach 100% in 14 h; trying again on Dec 11"}
+    found = alerts.conditions(_facts(full_charge=full), config)
+    alert = found["full_charge_failed"]
+    assert alert.title == "Full charge could not reach 100%" and alert.priority == "default"
+    assert alert.message == "Full charge stopped: could not reach 100% in 14 h; trying again on Dec 11."
+    assert alert.key == "1800000000"
+    assert alerts.conditions(_facts(full_charge={**full, "enabled": False}), config) == {}
+    assert alerts.conditions(_facts(full_charge={**full, "state": "charging"}), config) == {}
+
+
+def test_full_charge_alerts_can_be_switched_off_like_the_others(config):
+    full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1, "reason": "x", "done_ts": 5}
+    config["rules"]["full_charge_done"]["enabled"] = False
+    config["rules"]["full_charge_failed"]["enabled"] = False
+    assert alerts.conditions(_facts(full_charge=full), config) == {}
+    saved = alerts.set_config({"rules": {"full_charge_failed": {"enabled": False}}})
+    assert saved["rules"]["full_charge_failed"] == {"enabled": False}
+    assert alerts.RULES["full_charge_done"][0] == "Full charge done"

@@ -442,3 +442,48 @@ def test_a_charge_waiting_on_weak_sunlight_is_passed_to_the_page():
     snapshot = _snapshot()
     snapshot["charge_verification"] = {"status": "pending", "waiting_on": "weak_sunlight", "on_since": NOW - 600}
     assert _overview(snapshot=snapshot)["verification"] == {"status": "pending", "waiting_on": "weak_sunlight"}
+
+
+# ---------- periodic full charge ----------
+FULL = {"enabled": True, "every_months": 3, "last_full_ts": NOW - 90 * 86400, "due_ts": NOW - 3600,
+        "due": True, "state": "charging", "starts_ts": NOW - 3600, "estimate_h": 9.5,
+        "reason": "full charge: charging to 100%", "sun_ts": None, "failed_ts": None}
+
+
+def test_a_running_full_charge_has_its_own_headline():
+    block = [{"start": NOW - 3600, "end": NOW + 8 * 3600}]
+    rows = [_decision(action="on", decided_at=int(NOW) - 3600)]
+    out = _overview(decision=_decision(action="on"), snapshot=_snapshot(planned_intervals=block),
+                    decision_rows=rows, full_charge=FULL)
+    assert out["headline"]["title"] == "Charging to 100% to balance the packs."
+    assert out["headline"]["state"] == "charging" and out["headline"]["tone"] == "ok"
+    assert "Charging from the grid at $0.25" in out["headline"]["detail"]
+    assert out["plan"]["full_charge"]["state"] == "charging"
+    assert set(out["plan"]["full_charge"]) >= {"enabled", "every_months", "last_full_ts", "due_ts", "due",
+                                               "state", "starts_ts", "estimate_h"}
+    plain = _overview(decision=_decision(action="on"), snapshot=_snapshot(planned_intervals=block),
+                      decision_rows=rows)
+    assert plain["headline"]["title"] != out["headline"]["title"] and plain["plan"]["full_charge"] is None
+
+
+def test_a_scheduled_full_charge_is_the_next_charge():
+    start = MIDNIGHT - 2 * 3600
+    snapshot = _snapshot(planned_intervals=[{"start": start, "end": SUNRISE}])
+    out = _overview(snapshot=snapshot, full_charge={**FULL, "state": "scheduled", "starts_ts": start})
+    assert out["headline"]["title"] == "Not charging. Charging to 100% starts at 10 PM."
+    assert out["headline"]["detail"].startswith("One long charge so the packs balance, about 10 h.")
+
+
+def test_waiting_for_the_sun_is_mentioned_under_the_headline():
+    sun = MIDNIGHT + 13 * 3600                # Saturday 21 November, 1 PM local
+    out = _overview(snapshot=_snapshot(planned_intervals=[]),
+                    full_charge={**FULL, "state": "waiting_for_sun", "starts_ts": None, "sun_ts": sun})
+    assert out["headline"]["detail"].endswith("Full charge due: waiting for the sun on Saturday.")
+
+
+def test_full_charge_moments_join_the_activity_list():
+    events = [{"ts": NOW - 3600, "kind": "battery_full", "title": "Battery full (100%)", "detail": ""},
+              {"ts": NOW - 3 * 86400, "kind": "battery_full", "title": "Battery full (100%)", "detail": ""}]
+    out = _overview(full_charge_events=events, activity_since=NOW - 86400)
+    assert [e["title"] for e in out["activity"]].count("Battery full (100%)") == 1
+    assert out["activity"][0]["ts"] == NOW - 3600
