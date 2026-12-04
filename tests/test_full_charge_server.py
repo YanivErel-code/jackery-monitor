@@ -435,3 +435,23 @@ async def test_the_planned_start_holds_through_idle_ticks(monitor, monkeypatch):
     advance(monitor, monkeypatch, start + 1)
     plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
     assert plan.action == "on" and plan.full_charge["state"] == "charging"
+
+
+# ---------- the status path alone (no planner tick) ----------
+async def test_the_status_closes_a_run_that_reached_full_without_a_planner_tick(monitor, monkeypatch):
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    add_minutes(monitor, NOW + 3600, 2)
+    advance(monitor, monkeypatch, NOW + 3600 + 300)
+    status = monitor._full_charge_status("MAIN")
+    assert status["state"] == "idle" and status["completed_ts"] == NOW + 3600
+    entry = state_file(monitor)
+    assert entry["run"] is None and entry["ended_ts"] == NOW + 3600 + 300
+
+
+async def test_switching_grid_charging_off_mid_run_ends_it_and_frees_the_car_to_the_sun(monitor, monkeypatch):
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "mode": "off"}, device_sn="MAIN")
+    advance(monitor, monkeypatch, NOW + 600)
+    assert await monitor._smart_charge_evaluate(device_sn="MAIN") is None      # no planner tick at all
+    status = monitor._full_charge_status("MAIN")
+    assert status["state"] == "waiting_for_sun" and state_file(monitor)["run"] is None
