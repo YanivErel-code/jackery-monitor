@@ -462,3 +462,25 @@ async def test_test_mode_status_shows_the_run_it_would_make(monitor):
                                     device_sn="MAIN")
     await monitor._smart_charge_evaluate(device_sn="MAIN")
     assert monitor._full_charge_status("MAIN")["state"] == "charging"
+
+
+async def test_reaching_full_wakes_the_planner_from_the_event_loop(monitor, monkeypatch):
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    monitor._full_charge_history("MAIN", NOW + 100)
+    monitor.state.smart_charge_wake.clear()
+    add_minutes(monitor, NOW + 3600, 2)
+    monitor._FULL_CHARGE_SCAN["MAIN"] = {**monitor._FULL_CHARGE_SCAN.get("MAIN", {}), "checked_at": NOW,
+                                         "scanned_until": NOW + 3000, "episodes": [], "last_full_ts": None}
+    monitor._full_charge_history("MAIN", NOW + 3600 + 120)
+    assert monitor.state.smart_charge_wake.is_set()
+
+
+def test_a_page_in_a_worker_thread_does_not_touch_the_wake_event(monitor):
+    monitor.full_charge.update_state("MAIN", {"run": {"started_ts": NOW, "estimate_h": 5}})
+    monitor._FULL_CHARGE_SCAN["MAIN"] = {"checked_at": NOW - 600, "scanned_until": NOW - 600,
+                                         "episodes": [], "last_full_ts": None}
+    add_minutes(monitor, NOW + 60, 2)
+    monitor._FULL_CHARGE_SCAN["MAIN"] = {"checked_at": NOW - 600, "scanned_until": NOW - 600,
+                                         "episodes": [], "last_full_ts": None}
+    monitor._full_charge_history("MAIN", NOW + 200)          # no running loop here
+    assert not monitor.state.smart_charge_wake.is_set()

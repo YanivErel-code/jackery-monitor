@@ -2364,8 +2364,16 @@ def _full_charge_history(device_sn: str, now: float) -> dict:
     _FULL_CHARGE_SCAN[device_sn] = result
     if result["last_full_ts"] is not None and result["last_full_ts"] != previous and cached:
         # A run in progress ends the moment the battery is full: plan now
-        # rather than at the next five-minute tick.
-        if full_charge.load_state(device_sn)["run"] is not None:
+        # rather than at the next five-minute tick. Only from the event
+        # loop's own thread (the excess-solar tick): asyncio.Event is not
+        # thread-safe, and a page served from a worker thread leaves it to
+        # the next tick.
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        if on_loop and full_charge.load_state(device_sn)["run"] is not None:
             state.smart_charge_wake.set()
     return result
 
