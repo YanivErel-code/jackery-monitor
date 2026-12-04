@@ -396,3 +396,42 @@ async def test_full_charge_done_alert_once_per_full_charge(monitor, monkeypatch)
     assert found["full_charge_done"].priority == "low" and found["full_charge_done"].key == str(NOW + 3600)
     advance(monitor, monkeypatch, NOW + 14 * 3600)
     assert monitor._alert_facts(monitor.api_app_summary())["full_charge"]["done_ts"] is None
+
+
+# ---------- no pause under an hour before a new run ----------
+def _command(mod, ts, action):
+    mod.state.energy.record_smart_charge_decision(
+        "MAIN", {"decided_at": ts, "mode": "active", "action": action, "sunrise_ts": SUNRISE}, executed=True)
+
+
+def test_idle_ticks_do_not_hold_back_a_new_run(monitor):
+    # Every idle tick sends OFF again: none of them is the end of a charge.
+    for minutes in range(5, 300, 5):
+        _command(monitor, NOW - minutes * 60, "off")
+    assert monitor._full_charge_pause_until("MAIN", NOW, monitor.smart_charge.get_config("MAIN")) is None
+
+
+def test_a_new_run_starts_an_hour_after_the_last_charge_ended(monitor):
+    _command(monitor, NOW - 3000, "on")
+    _command(monitor, NOW - 1200, "off")             # the charge ended 20 minutes ago
+    _command(monitor, NOW - 600, "off")              # an idle tick since
+    cfg = monitor.smart_charge.get_config("MAIN")
+    assert monitor._full_charge_pause_until("MAIN", NOW, cfg) == NOW - 1200 + 3600
+    assert monitor._full_charge_pause_until("MAIN", NOW + 2400, cfg) is None
+
+
+async def test_the_planned_start_holds_through_idle_ticks(monitor, monkeypatch):
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "full_charge_every_months": 1},
+                                    device_sn="MAIN")
+    add_minutes(monitor, NOW - 40 * 86400, 2)
+    monitor.state.last_status["battery_percent"] = 99
+    monitor.state.battery_packs_by_sn["MAIN"] = [{"deviceSn": f"PACK-{i}", "rb": 99} for i in range(5)]
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    start = plan.full_charge["starts_ts"]
+    for ts in range(NOW + 300, int(start), 300):
+        advance(monitor, monkeypatch, ts)
+        plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+        assert plan.action == "off" and plan.full_charge["starts_ts"] == pytest.approx(start, abs=60)
+    advance(monitor, monkeypatch, start + 1)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "on" and plan.full_charge["state"] == "charging"

@@ -2474,19 +2474,28 @@ def _full_charge_top_off(device_sn: str, history: dict, capacity_wh: float,
 
 
 def _full_charge_pause_until(device_sn: str, now: float, config: dict) -> float | None:
-    """An hour after the plug was last switched off, if that was under an hour
-    ago: a new full charge waits so no pause is shorter than an hour."""
+    """An hour after a charge last ended, if that was under an hour ago: a new
+    full charge waits so no pause is shorter than an hour.
+
+    A charge ends at the first executed OFF after an executed ON. Every idle
+    tick also records an executed OFF, so the latest OFF alone says nothing
+    about when charging stopped."""
     from smart_charge_schedule import MIN_PAUSE_S
 
     if config.get("mode") != "active" or not config.get("kasa_device_host"):
         return None
+    executed = ("FROM smart_charge_decisions WHERE device_sn=? AND decided_at>=? AND decided_at<=? "
+                "AND mode='active' AND executed=1 AND action")
     with state.energy._conn() as connection:
-        latest = connection.execute(
-            """SELECT decided_at, action FROM smart_charge_decisions
-               WHERE device_sn=? AND decided_at>=? AND decided_at<=?
-               AND mode='active' AND executed=1 AND action IN ('on','off')
-               ORDER BY decided_at DESC LIMIT 1""", (device_sn, now - MIN_PAUSE_S, now)).fetchone()
-    return latest["decided_at"] + MIN_PAUSE_S if latest and latest["action"] == "off" else None
+        last_on = connection.execute(f"SELECT MAX(decided_at) {executed}='on'",
+                                     (device_sn, now - 86400, now)).fetchone()[0]
+        if last_on is None:
+            return None
+        stopped = connection.execute(f"SELECT MIN(decided_at) {executed}='off'",
+                                     (device_sn, last_on, now)).fetchone()[0]
+    if stopped is None or now - stopped >= MIN_PAUSE_S:
+        return None
+    return stopped + MIN_PAUSE_S
 
 
 def _full_charge_step(device_sn: str, plan, *, cfg: dict, now: float, soc_pct: float,
