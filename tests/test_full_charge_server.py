@@ -455,3 +455,10 @@ async def test_switching_grid_charging_off_mid_run_ends_it_and_frees_the_car_to_
     assert await monitor._smart_charge_evaluate(device_sn="MAIN") is None      # no planner tick at all
     status = monitor._full_charge_status("MAIN")
     assert status["state"] == "waiting_for_sun" and state_file(monitor)["run"] is None
+
+
+async def test_test_mode_status_shows_the_run_it_would_make(monitor):
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "mode": "test"},
+                                    device_sn="MAIN")
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert monitor._full_charge_status("MAIN")["state"] == "charging"

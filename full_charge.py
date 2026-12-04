@@ -437,7 +437,10 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
         out.update(state="charging", starts_ts=float(run["started_ts"]), estimate_h=estimate,
                    reason="full charge: charging to 100% to balance the packs")
     elif (planned and planned.get("due") and planned.get("due_ts") == info["due_ts"]
-          and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish")):
+          and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish")
+          + (("charging",) if grid_available else ())):
+        # "charging" without a run kept here is test mode's run, which is not
+        # stored; with grid charging switched off there is none to show.
         out.update({key: planned.get(key) for key in ("state", "starts_ts", "estimate_h", "reason", "sun_ts")})
     elif grid_available:
         out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
