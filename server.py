@@ -2374,26 +2374,29 @@ def _full_charge_settle(device_sn: str, cfg: dict, history: dict, entry: dict, n
                         tz, persist: bool) -> dict:
     """Close what history has finished: a run that reached full, a due period
     that a full charge (by grid or sun) ended. Returns the updated entry."""
-    changed = False
+    changes: dict = {}
     last_full = history["last_full_ts"]
     run = entry["run"]
     active = cfg["mode"] == "active" and bool(cfg.get("kasa_device_host"))
     if run is not None and ((last_full is not None and last_full >= run["started_ts"])
                             or not cfg["full_charge_enabled"] or not active):
-        entry["run"], entry["ended_ts"], changed = None, now, True
+        changes.update(run=None, ended_ts=now)
     info = full_charge.due_info(enabled=cfg["full_charge_enabled"],
                                 every_months=cfg["full_charge_every_months"],
                                 last_full_ts=last_full, failed_ts=entry["failed_ts"], now=now, tz=tz)
     if info["due"] and entry["due_since"] is None:
-        entry["due_since"], changed = now, True
+        changes["due_since"] = now
     elif not info["due"] and entry["due_since"] is not None:
         if last_full is not None and last_full >= entry["due_since"]:
-            entry["completed_ts"] = history["episodes"][-1][0] if history["episodes"] else last_full
+            changes["completed_ts"] = history["episodes"][-1][0] if history["episodes"] else last_full
             log.info("full charge: %s reached 100%%", device_sn)
-        entry["due_since"], changed = None, True
-    if changed and persist:
-        full_charge.save_state(device_sn, entry)
-    return entry
+        changes["due_since"] = None
+    if not changes:
+        return entry
+    if persist:
+        return full_charge.update_state(device_sn, changes,
+                                        clear_run_started=run["started_ts"] if run else None)
+    return {**entry, **changes}
 
 
 def _full_charge_status(device_sn: str, now: float | None = None, *, persist: bool = True) -> dict:
@@ -2419,6 +2422,8 @@ def _full_charge_car_hold(device_sn: str) -> dict | None:
     """The full-charge status when it holds car charging off, else None.
     Fails open: a status that cannot be worked out does not hold the car."""
     try:
+        if not smart_charge.get_config(device_sn)["full_charge_enabled"]:
+            return None
         status = _full_charge_status(device_sn)
     except Exception as error:
         log.debug("full charge status unavailable for %s: %s", device_sn, error)
@@ -2522,16 +2527,15 @@ def _full_charge_step(device_sn: str, plan, *, cfg: dict, now: float, soc_pct: f
         pause_until=_full_charge_pause_until(device_sn, now, cfg), hold=hold)
     _FULL_CHARGE_PLANNED[device_sn] = decision
     if active and record and decision["event"] == "started":
-        entry["run"] = decision["run"]
-        full_charge.save_state(device_sn, entry)
+        entry = full_charge.update_state(device_sn, {"run": decision["run"]})
         log.info("full charge: %s started, about %.1f h", device_sn, decision["estimate_h"])
     elif active and record and decision["event"] == "failed":
-        entry.update(run=None, failed_ts=now, failed_reason=decision["reason"], ended_ts=now)
-        full_charge.save_state(device_sn, entry)
+        entry = full_charge.update_state(
+            device_sn, {"run": None, "failed_ts": now, "failed_reason": decision["reason"], "ended_ts": now})
         log.warning("full charge: %s %s", device_sn, decision["reason"])
     elif active and record and entry["run"] is not None and decision["run"] is None:
-        entry.update(run=None, ended_ts=now)
-        full_charge.save_state(device_sn, entry)
+        entry = full_charge.update_state(device_sn, {"run": None, "ended_ts": now},
+                                         clear_run_started=entry["run"]["started_ts"])
     status = full_charge.public({**decision, "completed_ts": entry["completed_ts"]})
     plan.full_charge = status
     if decision["action"] == "on":

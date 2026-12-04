@@ -349,3 +349,16 @@ def test_state_file_round_trip(isolated_data):
     assert fc.load_state("OTHER")["run"] is None
     (isolated_data / "full_charge_state.json").write_text("not json")
     assert fc.load_state("MAIN")["run"] is None
+
+
+def test_state_updates_do_not_undo_a_run_started_meanwhile(isolated_data):
+    fc.update_state("MAIN", {"run": {"started_ts": 10.0, "estimate_h": 5}})
+    # A page read the old run (started at 10) and decided it was finished,
+    # while the planner had already started a new one at 20.
+    fc.update_state("MAIN", {"run": {"started_ts": 20.0, "estimate_h": 5}})
+    kept = fc.update_state("MAIN", {"run": None, "ended_ts": 30.0, "due_since": None}, clear_run_started=10.0)
+    assert kept["run"]["started_ts"] == 20.0 and kept["ended_ts"] is None
+    cleared = fc.update_state("MAIN", {"run": None, "ended_ts": 40.0}, clear_run_started=20.0)
+    assert cleared["run"] is None and cleared["ended_ts"] == 40.0
+    fc.update_state("MAIN", {"due_since": 50.0})
+    assert fc.load_state("MAIN")["ended_ts"] == 40.0 and fc.load_state("MAIN")["due_since"] == 50.0

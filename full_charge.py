@@ -481,9 +481,7 @@ def _read_all() -> dict[str, Any]:
         return {}
 
 
-def load_state(device_sn: str) -> dict[str, Any]:
-    with _lock:
-        entry = _read_all().get(device_sn)
+def _normal(entry: Any) -> dict[str, Any]:
     entry = entry if isinstance(entry, dict) else {}
     run = entry.get("run")
     if not (isinstance(run, dict) and _number(run.get("started_ts")) is not None):
@@ -498,16 +496,40 @@ def load_state(device_sn: str) -> dict[str, Any]:
     }
 
 
+def load_state(device_sn: str) -> dict[str, Any]:
+    with _lock:
+        return _normal(_read_all().get(device_sn))
+
+
 def save_state(device_sn: str, entry: dict[str, Any]) -> None:
+    update_state(device_sn, entry)
+
+
+def update_state(device_sn: str, changes: dict[str, Any], *,
+                 clear_run_started: float | None = None) -> dict[str, Any]:
+    """Change some fields of a device's entry in one locked read-modify-write,
+    so the planner tick and the pages never undo each other's changes.
+
+    With `clear_run_started`, "run": None only clears the run that started
+    then; a run started meanwhile is kept. Returns the entry as stored."""
     path = _state_file()
-    try:
-        with _lock:
-            data = _read_all()
-            data[device_sn] = entry
+    with _lock:
+        data = _read_all()
+        entry = _normal(data.get(device_sn))
+        changes = dict(changes)
+        if clear_run_started is not None and changes.get("run", 0) is None:
+            current = entry["run"]
+            if current is not None and current.get("started_ts") != clear_run_started:
+                changes.pop("run")
+                changes.pop("ended_ts", None)
+        entry.update(changes)
+        data[device_sn] = entry
+        try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w") as handle:
                 json.dump(data, handle, indent=2, sort_keys=True)
             os.replace(tmp, path)
-    except OSError as error:
-        log.warning("full charge state not saved: %s", error)
+        except OSError as error:
+            log.warning("full charge state not saved: %s", error)
+        return entry
