@@ -5,7 +5,9 @@ The BMS balances the expansion packs only at a genuine full charge. With
 `full_charge_every_months` calendar months. Solar does it when the
 forecast says it can; otherwise the grid does it in one continuous run,
 timed to end around the next sunrise. Car charging from excess solar is held
-off while a full charge is due or running (server.py `_balance_due_for`).
+off while a full charge is due or running (server.py `_balance_due_for`); with
+the setting on, that replaces the excess-solar controller's own balance rule.
+In test mode it only works out what it would do.
 
 Everything here is a pure function of its inputs except the small state file
 at the end (the run in progress and the last failed attempt), so the server,
@@ -22,7 +24,7 @@ import logging
 import math
 import os
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta, timezone, tzinfo
 from itertools import pairwise
 from typing import Any
@@ -47,10 +49,17 @@ PACK_EXPECT_S = 24 * 3600
 PACK_MEMORY_S = 7 * 86400
 # The BMS has finished when, with grid charging on, main and every pack are
 # at 99% or more and the unit has taken under 50 W in all (grid and sun) for
-# 20 minutes.
+# 20 minutes, after it took real charging power (BMS_DRAW_W) earlier in the
+# same stretch of grid charging: a charger slow to start (plug on, AC 0 for
+# up to 70 minutes, seen live) has not finished anything.
 BMS_DONE_PCT = 99.0
 BMS_DONE_W = 50.0
 BMS_DONE_S = 20 * 60
+BMS_DRAW_W = 200.0
+# Pack readings are stored about every five minutes; none for this long
+# while a run charges means the packs went quiet, and 100% cannot be
+# confirmed (see decide's `packs_quiet_since`).
+PACK_QUIET_S = 30 * 60
 # Grid charging counts as on for this long after each executed ON command
 # (the planner repeats it every tick, at most five minutes apart, while a
 # charge runs), and until the next OFF decision. Ticks that stop, or a plug
@@ -182,28 +191,33 @@ def full_moments(minutes: Sequence[tuple[float, float | None, float | None]],
     `grid_on` the (start, end) spans in which grid charging was on. A minute
     is full when main and every pack read 100%, or when it ends BMS_DONE_S
     of grid charging in which main and every pack stayed at 99% or more
-    while the unit took under 50 W.
+    while the unit took under 50 W, after it took BMS_DRAW_W or more in an
+    earlier minute of the same grid-charging span.
     """
     index = _Packs(packs)
     spans = sorted((float(a), float(b)) for a, b in grid_on)
     starts = [a for a, _ in spans]
 
-    def charging(ts: float) -> bool:
+    def span_of(ts: float) -> int | None:
         i = bisect.bisect_right(starts, ts) - 1
-        return i >= 0 and spans[i][0] <= ts < spans[i][1]
+        return i if i >= 0 and spans[i][0] <= ts < spans[i][1] else None
 
     found: list[int] = []
     run_from: float | None = None
     previous: float | None = None
+    drew_in: int | None = None          # the grid-charging span in which the charger last drew power
     for row in sorted(minutes, key=lambda r: r[0]):
         ts, main, input_w = float(row[0]), _number(row[1]), _number(row[2])
         if main is None:
             run_from = previous = None
             continue
+        span = span_of(ts)
+        if span is not None and input_w is not None and input_w >= BMS_DRAW_W:
+            drew_in = span
         known, socs = index.at(ts)
         full = main >= FULL_PCT - 1e-9 and _packs_at_least(known, socs, FULL_PCT)
         bms = (main >= BMS_DONE_PCT and input_w is not None and input_w < BMS_DONE_W
-               and charging(ts) and _packs_at_least(known, socs, BMS_DONE_PCT))
+               and span is not None and drew_in == span and _packs_at_least(known, socs, BMS_DONE_PCT))
         if bms and (run_from is None or previous is None or ts - previous > 60):
             run_from = ts
         elif not bms:
@@ -212,6 +226,34 @@ def full_moments(minutes: Sequence[tuple[float, float | None, float | None]],
         if full or (run_from is not None and ts - run_from >= BMS_DONE_S - 60):
             found.append(int(ts))
     return found
+
+
+def charger_idle_since(minutes: Sequence[tuple[float, float | None, float | None]],
+                       since_ts: float) -> float | None:
+    """Start of the stretch, up to the last minute, in which the battery has
+    stopped taking charge from the grid: main at 99% or more and under 50 W
+    in all, after a minute (since `since_ts`, the run charging) in which it
+    took BMS_DRAW_W or more. None when the latest minute is not like that.
+
+    `minutes` are (bucket_ts, main_pct, input_w) rows of a run that is
+    charging (not on hold): the BMS-finished rule without the packs, for
+    when the pack readings have stopped (see decide's `packs_quiet_since`)."""
+    rows = sorted((float(ts), _number(main), _number(input_w)) for ts, main, input_w in minutes
+                  if _number(ts) is not None and float(ts) >= since_ts)
+    start: float | None = None
+    i = len(rows) - 1
+    while i >= 0:                       # the idle stretch, newest first, minute after minute
+        ts, main, input_w = rows[i]
+        idle = (main is not None and main >= BMS_DONE_PCT
+                and input_w is not None and input_w < BMS_DONE_W)
+        if not idle or (start is not None and start - ts > 120):
+            break
+        start = ts
+        i -= 1
+    if start is None:
+        return None
+    drew = any(input_w is not None and input_w >= BMS_DRAW_W for _ts, _main, input_w in rows[:i + 1])
+    return start if drew else None
 
 
 def episodes(moments: Iterable[int], gap_s: int = EPISODE_GAP_S) -> list[tuple[int, int]]:
@@ -433,6 +475,14 @@ def run_limit_s(estimate_h: float | None) -> float:
     return min(MAX_RUN_S, max(RUN_OVERRUN_FACTOR * estimate_h, estimate_h + RUN_SPARE_H) * 3600.0)
 
 
+def run_bound_s(run: dict[str, Any]) -> float:
+    """Seconds of charging a run may take without reaching full: run_limit_s
+    of its estimate, or more once a hold has re-based it (`bound_s`, see
+    rebased_after_hold)."""
+    bound = _number(run.get("bound_s"))
+    return bound if bound is not None else run_limit_s(_number(run.get("estimate_h")))
+
+
 def run_charging_s(run: dict[str, Any], now: float) -> float:
     """Seconds a run has been charging: since it started, less time on hold."""
     held = _number(run.get("held_s")) or 0.0
@@ -443,14 +493,27 @@ def run_charging_s(run: dict[str, Any], now: float) -> float:
 
 
 def with_hold(run: dict[str, Any], now: float, hold: bool) -> dict[str, Any]:
-    """The run with a hold's start or end recorded (unchanged otherwise)."""
+    """The run with a hold's start or end recorded (unchanged otherwise).
+    The end also stamps `resumed_ts`, from which charging is watched again."""
     since = _number(run.get("held_since"))
     if hold and since is None:
         return {**run, "held_since": now}
     if not hold and since is not None:
         return {**run, "held_s": (_number(run.get("held_s")) or 0.0) + max(0.0, now - since),
-                "held_since": None}
+                "held_since": None, "resumed_ts": now}
     return run
+
+
+def rebased_after_hold(run: dict[str, Any], now: float, need_h: float | None) -> dict[str, Any]:
+    """A run whose hold has just ended, with its safety bound re-based on the
+    need from the battery as it is now: the home drained it during the hold
+    (a two-day manual hold empties it), so the estimate made at the start no
+    longer says how long the rest takes. The run may charge at least
+    run_limit_s(need) more from here; the bound never shrinks."""
+    if need_h is None:
+        return run
+    bound = max(run_bound_s(run), run_charging_s(run, now) + run_limit_s(need_h))
+    return {**run, "bound_s": round(bound, 1), "need_after_hold_h": round(need_h, 2)}
 
 
 def reached_full(run: dict[str, Any] | None, last_full_ts: float | None) -> bool:
@@ -500,12 +563,16 @@ def _base(info: dict[str, Any], failed_ts: float | None) -> dict[str, Any]:
         **{key: info[key] for key in ("enabled", "every_months", "last_full_ts", "due_ts", "due")},
         "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
         "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
-        "stopping": False, "car_released": False,
+        "stopping": False, "car_released": False, "paused": False, "dry_run": False,
     }
 
 
 NO_GRID_REASON = "full charge due: grid charging is not on, so it waits for the sun"
 CAR_RELEASED_REASON = "full charge due: grid charging is off, so the car is charging again"
+HOLD_CAR_RELEASED_REASON = "full charge due: grid charging is on hold, so the car is charging again"
+PAUSED_REASON = "full charge paused by the hold; it carries on when the hold ends"
+DRY_RUN_NOTE = " (test mode: nothing is switched)"
+HANDED_OVER_NOTE = "; grid charging carries on as planned"
 
 
 def _no_grid(out: dict[str, Any], now: float, car_hold_ends_ts: float | None,
@@ -518,6 +585,37 @@ def _no_grid(out: dict[str, Any], now: float, car_hold_ends_ts: float | None,
     return out
 
 
+def handed_over(run: dict[str, Any] | None) -> bool:
+    return run is not None and _number(run.get("handed_over_ts")) is not None
+
+
+def gave_up(run: dict[str, Any] | None) -> bool:
+    """The run has given up (`failed_ts` in it) and waits for its OFF."""
+    return run is not None and _number(run.get("failed_ts")) is not None
+
+
+def _retry_reason(retry_ts: float, tz: tzinfo, failed_reason: str | None) -> str:
+    """While a failed attempt waits to be retried: what happened, truthfully
+    (pack readings missing is not "could not reach 100%")."""
+    if failed_reason and "packs have not reported" in failed_reason:
+        return f"full charge could not confirm 100% (pack readings missing); trying again on {_date(retry_ts, tz)}"
+    return f"full charge could not reach 100%; trying again on {_date(retry_ts, tz)}"
+
+
+def _stop_reason(*, now: float, tz: tzinfo, charged_s: float, packs_quiet_since: float | None,
+                 idle: bool) -> str:
+    retry = _date(now + RETRY_AFTER_S, tz)
+    if packs_quiet_since is not None:
+        quiet = f"the packs have not reported since {_clock(packs_quiet_since, tz)}"
+        if idle:
+            return (f"full charge stopped: the battery stopped taking charge, but {quiet}, so 100% "
+                    f"could not be confirmed; trying again on {retry}")
+        return (f"full charge stopped: {quiet}, so 100% could not be confirmed in "
+                f"{_hours_text(charged_s / 3600)} of charging; trying again on {retry}")
+    return (f"full charge stopped: could not reach 100% in {_hours_text(charged_s / 3600)} of "
+            f"charging; trying again on {retry}")
+
+
 def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
            last_full_ts: float | None, failed_ts: float | None,
            run: dict[str, Any] | None, soc_pct: float | None, capacity_wh: float | None,
@@ -525,7 +623,11 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
            solar_ts: int | None, ceiling_pct: float | None, grid_available: bool,
            planner_on: bool = False, pause_until: float | None = None,
            hold: bool = False, forecast_hours: Sequence[dict[str, Any]] | None = None,
-           sun_was_missed: bool = False, car_hold_ends_ts: float | None = None) -> dict[str, Any]:
+           sun_was_missed: bool = False, car_hold_ends_ts: float | None = None,
+           planner_wants: bool = False, dry_run: bool = False,
+           packs_quiet_since: float | None = None,
+           charger_idle_since: float | None = None,
+           failed_reason: str | None = None) -> dict[str, Any]:
     """What the full charge needs now.
 
     Returns the status shown everywhere (`state` is one of STATES) plus:
@@ -533,21 +635,33 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
               "off" when it stops or pauses a run, None to leave the plug
               to the normal planner.
       run:    the run in progress after this decision (None when there is none).
-      event:  "started", "failed" or "completed" when this decision starts a
-              run, gives it up, or switches the plug off at full. A completed
-              run stays (`stopping`, the car still held) until the caller has
-              the OFF confirmed and clears it.
+      event:  "started", "completed", "failed" or "handed_over" when this
+              decision starts a run, switches the plug off at full, gives
+              the run up (switching the plug off), or gives it up while the
+              planner wants to charge (the plug stays on: one run, never
+              off and on again minutes apart). An ended run stays
+              (`stopping`, the car still held) until the caller has an OFF
+              confirmed and clears it; the OFF is sent again until then.
 
     `planner_on` (the planner is charging or wants to) starts a due grid run
-    at once, so two charges never sit minutes apart; `pause_until` (an hour
-    after the plug was last switched off) holds a new start back so no pause
-    is shorter than an hour. `hold` (laundry or manual) pauses a run without
-    ending it, and its time does not count toward the safety bound.
-    `forecast_hours` (the no-grid forecast) gives the SOC the battery will
-    have when a scheduled run starts. `sun_was_missed`: the sun was waited
-    for once this due period and did not finish it. `grid_available` is
-    False when no grid run can happen (grid charging off, test mode, no
-    plug); the car is then held only until `car_hold_ends_ts`.
+    at once, so two charges never sit minutes apart; `planner_wants` (the
+    planner's own plan is ON now) hands the plug over when a run gives up.
+    `pause_until` (an hour after the plug was last switched off) holds a new
+    start back so no pause is shorter than an hour. `hold` (laundry or
+    manual) pauses a run without ending it; its time does not count toward
+    the safety bound, and when it ends the bound is re-based on what is
+    left to charge (rebased_after_hold). `forecast_hours` (the no-grid
+    forecast) gives the SOC the battery will have when a scheduled run
+    starts. `sun_was_missed`: the sun was waited for once this due period
+    and did not finish it. `grid_available` is False when no grid run can
+    happen (grid charging off, no plug); the car is then held only until
+    `car_hold_ends_ts`, which a long manual hold also sets. `dry_run` (test
+    mode) works out what it would do and does nothing: no run, no plug, no
+    car hold. `packs_quiet_since` (the last pack reading, when the packs
+    stopped reporting during a run) and `charger_idle_since` (see
+    charger_idle_since) end a run that cannot confirm 100% once the battery
+    has stopped taking charge, with a reason that says so. `failed_reason`
+    is the last failed attempt's, for the wording while it waits.
     """
     info = due_info(enabled=enabled, every_months=every_months, last_full_ts=last_full_ts,
                     failed_ts=failed_ts, now=now, tz=tz)
@@ -555,33 +669,61 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     if not enabled:
         out["reason"] = "full charge off"
         return out
+    if handed_over(run):
+        # Given up while the planner wanted to charge: the planner has the
+        # plug; the car waits until it is off.
+        out.update(state="could_not_finish", stopping=True, run=run,
+                   reason=(run.get("failed_reason") or "full charge stopped") + HANDED_OVER_NOTE)
+        return out
     if run is not None and reached_full(run, last_full_ts):
         out.update(action="off", run=run, event="completed", stopping=True,
                    reason="full charge done: the battery reached 100%, so grid charging stops here")
         return out
+    if gave_up(run):
+        failed_at = float(run["failed_ts"])
+        out.update(state="could_not_finish", due=False, action="off", event="failed", run=run,
+                   stopping=True, failed_ts=failed_at, due_ts=failed_at + RETRY_AFTER_S,
+                   reason=run.get("failed_reason") or "full charge stopped")
+        return out
     if info["retry_ts"] is not None:
-        out.update(state="could_not_finish",
-                   reason=f"full charge could not reach 100%; trying again on {_date(info['retry_ts'], tz)}")
+        out.update(state="could_not_finish", reason=_retry_reason(info["retry_ts"], tz, failed_reason))
         return out
     if not info["due"]:
         out["reason"] = f"full charge next due {_date(info['due_ts'], tz)}"
         return out
+
+    def hours_for(soc: float) -> float | None:
+        return hours_needed(soc, capacity_wh or 0.0, stored_w, allowance_h)
+
     if run is not None:
+        resumed = not hold and _number(run.get("held_since")) is not None
         run = with_hold(run, now, hold)
+        if resumed and soc_pct is not None and capacity_wh:
+            run = rebased_after_hold(run, now, hours_for(soc_pct))
         started = float(run["started_ts"])
         estimate = _number(run.get("estimate_h"))
         charged_s = run_charging_s(run, now)
         out.update(starts_ts=started, estimate_h=estimate)
-        if charged_s >= run_limit_s(estimate):
-            out.update(state="could_not_finish", due=False, action="off", event="failed",
-                       failed_ts=now, due_ts=now + RETRY_AFTER_S,
-                       reason=(f"full charge stopped: could not reach 100% in "
-                               f"{_hours_text(charged_s / 3600)} of charging; trying again on "
-                               f"{_date(now + RETRY_AFTER_S, tz)}"))
+        watched_from = max(started, _number(run.get("resumed_ts")) or started)
+        idle = (not hold and packs_quiet_since is not None and charger_idle_since is not None
+                and charger_idle_since >= watched_from and now - charger_idle_since >= BMS_DONE_S)
+        if idle or charged_s >= run_bound_s(run):
+            reason = _stop_reason(now=now, tz=tz, charged_s=charged_s,
+                                  packs_quiet_since=packs_quiet_since, idle=idle)
+            ended = {**run, "failed_ts": now, "failed_reason": reason}
+            out.update(state="could_not_finish", due=False, failed_ts=now, due_ts=now + RETRY_AFTER_S,
+                       stopping=True, reason=reason)
+            if planner_wants and not hold:
+                out.update(event="handed_over", run={**ended, "handed_over_ts": now},
+                           reason=reason + HANDED_OVER_NOTE)
+            else:
+                out.update(event="failed", action="off", run=ended)
             return out
         out.update(state="charging", run=run)
         if hold:
-            out.update(action="off", reason="full charge paused by the hold; it carries on when the hold ends")
+            released = car_hold_ends_ts is not None and now >= car_hold_ends_ts
+            out.update(action="off", paused=True, car_released=released,
+                       reason=HOLD_CAR_RELEASED_REASON if released else PAUSED_REASON)
         else:
             out.update(action="on", reason=(
                 "full charge: charging to 100% to balance the packs, one run until the battery is full"
@@ -593,19 +735,21 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     if solar_ts is not None and not low_ceiling and not sun_was_missed:
         out.update(state="waiting_for_sun", sun_ts=solar_ts,
                    reason=f"full charge due: waiting for the sun on {_day(solar_ts, tz)}")
-        if not grid_available:
+        if dry_run:
+            out.update(dry_run=True, reason=out["reason"] + DRY_RUN_NOTE)
+        elif not grid_available:
             out["car_released"] = car_hold_ends_ts is not None and now >= car_hold_ends_ts
             if out["car_released"]:
                 out["reason"] = CAR_RELEASED_REASON
         return out
-    if not grid_available or soc_pct is None or not capacity_wh:
+    if dry_run and (soc_pct is None or not capacity_wh):
+        out.update(state="scheduled", dry_run=True,
+                   reason="full charge due: the start time is worked out at the next plan check" + DRY_RUN_NOTE)
+        return out
+    if not dry_run and (not grid_available or soc_pct is None or not capacity_wh):
         return _no_grid(out, now, car_hold_ends_ts)
-
-    def hours_for(soc: float) -> float | None:
-        return hours_needed(soc, capacity_wh, stored_w, allowance_h)
-
     if hours_for(soc_pct) is None:
-        out.update(state="could_not_finish",
+        out.update(state="could_not_finish", dry_run=dry_run,
                    reason="full charge cannot reach 100%: the grid charge does not exceed what the home uses")
         return out
     if planner_on:
@@ -620,6 +764,11 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     why = (f"; the battery has been topping out at {ceiling_pct:.0f}%, so the grid does it"
            if low_ceiling and solar_ts is not None else "")
     out["estimate_h"] = estimate
+    if dry_run:
+        out.update(state="scheduled", starts_ts=max(start, now), dry_run=True, reason=(
+            f"full charge due: would charge to 100% from {_clock(max(start, now), tz)}, "
+            f"about {_hours_text(estimate)}{why}{DRY_RUN_NOTE}"))
+        return out
     if start <= now and not hold:
         new_run = {"started_ts": now, "estimate_h": estimate, "start_soc_pct": soc_pct}
         out.update(state="charging", starts_ts=now, action="on", run=new_run, event="started",
@@ -629,13 +778,16 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     out.update(state="scheduled", starts_ts=max(start, now), reason=(
         f"full charge due: charging to 100% from {_clock(max(start, now), tz)}, "
         f"about {_hours_text(estimate)}" + ("; waiting for the hold to end" if start <= now else "") + why))
+    if start <= now and car_hold_ends_ts is not None and now >= car_hold_ends_ts:
+        out.update(car_released=True, reason=HOLD_CAR_RELEASED_REASON)
     return out
 
 
 def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
              last_full_ts: float | None, failed_ts: float | None, run: dict[str, Any] | None,
              planned: dict[str, Any] | None, grid_available: bool,
-             car_hold_ends_ts: float | None = None) -> dict[str, Any]:
+             car_hold_ends_ts: float | None = None, dry_run: bool = False,
+             failed_reason: str | None = None) -> dict[str, Any]:
     """The status without a forecast: for the car hold, the pages and alerts.
 
     `planned` is the latest `decide` result for this device (with
@@ -649,18 +801,35 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
                  and 0 <= now - (_number(planned.get("planned_at")) or -math.inf) <= PLAN_FRESH_S)
     if not enabled:
         out["reason"] = "full charge off"
+    elif handed_over(run):
+        out.update(state="could_not_finish", stopping=True,
+                   reason=(run.get("failed_reason") or "full charge stopped") + HANDED_OVER_NOTE)
     elif run is not None and reached_full(run, last_full_ts):
         # Full, and the plug is being switched off: the car waits for that.
-        out.update(stopping=True, reason="full charge done: the battery reached 100%")
+        out.update(stopping=True, reason="full charge done: the battery reached 100%; grid charging is switching off")
+    elif gave_up(run):
+        failed_at = float(run["failed_ts"])
+        out.update(state="could_not_finish", due=False, stopping=True, failed_ts=failed_at,
+                   due_ts=failed_at + RETRY_AFTER_S, reason=run.get("failed_reason") or "full charge stopped")
     elif info["retry_ts"] is not None:
-        out.update(state="could_not_finish",
-                   reason=f"full charge could not reach 100%; trying again on {_date(info['retry_ts'], tz)}")
+        out.update(state="could_not_finish", reason=_retry_reason(info["retry_ts"], tz, failed_reason))
     elif not info["due"]:
         out["reason"] = f"full charge next due {_date(info['due_ts'], tz)}"
     elif run is not None:
         estimate = _number(run.get("estimate_h"))
+        paused = _number(run.get("held_since")) is not None
+        released = paused and car_hold_ends_ts is not None and now >= car_hold_ends_ts
         out.update(state="charging", starts_ts=float(run["started_ts"]), estimate_h=estimate,
-                   reason="full charge: charging to 100% to balance the packs")
+                   paused=paused, car_released=released,
+                   reason=(HOLD_CAR_RELEASED_REASON if released else PAUSED_REASON if paused
+                           else "full charge: charging to 100% to balance the packs"))
+    elif dry_run:
+        if fresh and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish"):
+            out.update({key: planned.get(key) for key in ("state", "starts_ts", "estimate_h", "reason", "sun_ts")})
+        else:
+            out.update(state="scheduled",
+                       reason="full charge due: the start time is worked out at the next plan check" + DRY_RUN_NOTE)
+        out["dry_run"] = True
     elif not grid_available:
         sun = planned.get("sun_ts") if fresh and planned.get("state") == "waiting_for_sun" else None
         if sun:
@@ -669,6 +838,9 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
                  f"full charge due: waiting for the sun on {_day(sun, tz)}" if sun else NO_GRID_REASON)
     elif fresh and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish"):
         out.update({key: planned.get(key) for key in ("state", "starts_ts", "estimate_h", "reason", "sun_ts")})
+        if (out["state"] == "scheduled" and car_hold_ends_ts is not None and now >= car_hold_ends_ts
+                and planned.get("car_released")):
+            out.update(car_released=True, reason=HOLD_CAR_RELEASED_REASON)
     else:
         out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
     return out
@@ -677,8 +849,9 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
 def holds_car(status: dict[str, Any] | None) -> bool:
     """Car charging from excess solar waits while a full charge is due or
     running, and until the plug is off after it (`stopping`); not once a
-    due period without a grid run has used its days (`car_released`)."""
-    if not status:
+    due period without a grid run (or under a long manual hold) has used its
+    days (`car_released`), and never in test mode (`dry_run`)."""
+    if not status or status.get("dry_run"):
         return False
     if status.get("stopping"):
         return True
@@ -686,11 +859,14 @@ def holds_car(status: dict[str, Any] | None) -> bool:
                 and status.get("state") in ("waiting_for_sun", "scheduled", "charging"))
 
 
+PUBLIC_KEYS = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state", "starts_ts",
+               "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts", "car_released",
+               "stopping", "paused", "dry_run")
+
+
 def public(status: dict[str, Any]) -> dict[str, Any]:
     """The fields the pages and the API show."""
-    keys = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state", "starts_ts",
-            "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts", "car_released")
-    return {key: status.get(key) for key in keys}
+    return {key: status.get(key) for key in PUBLIC_KEYS}
 
 
 def fixed_zone(offset_seconds: int | None) -> tzinfo:
@@ -739,11 +915,15 @@ def save_state(device_sn: str, entry: dict[str, Any]) -> None:
     update_state(device_sn, entry)
 
 
-def update_state(device_sn: str, changes: dict[str, Any], *,
-                 clear_run_started: float | None = None) -> dict[str, Any]:
+def update_state(device_sn: str, changes: dict[str, Any] | None = None, *,
+                 clear_run_started: float | None = None,
+                 mutate: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Change some fields of a device's entry in one locked read-modify-write,
     so the planner tick and the pages never undo each other's changes.
 
+    `mutate(entry)` works further changes out from the entry as it is stored
+    now, under the same lock (a change decided from an older read could undo
+    one made meanwhile); nothing is written when there are no changes.
     With `clear_run_started`, a change to "run" (clearing it, or recording a
     hold in it) only applies to the run that started then; a run started
     meanwhile, or none, is kept. Returns the entry as stored."""
@@ -751,7 +931,11 @@ def update_state(device_sn: str, changes: dict[str, Any], *,
     with _lock:
         data = _read_all()
         entry = _normal(data.get(device_sn))
-        changes = dict(changes)
+        changes = dict(changes or {})
+        if mutate is not None:
+            changes.update(mutate(dict(entry)) or {})
+            if not changes:
+                return entry
         if clear_run_started is not None and "run" in changes:
             current = entry["run"]
             if current is None or current.get("started_ts") != clear_run_started:

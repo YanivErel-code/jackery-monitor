@@ -2411,11 +2411,24 @@ def _full_charge_grid(cfg: dict) -> bool:
     return cfg.get("mode") == "active" and bool(cfg.get("kasa_device_host"))
 
 
+def _full_charge_dry_run(cfg: dict) -> bool:
+    """Test mode: the full charge works out what it would do and does none
+    of it (no run, no plug, no car hold)."""
+    return cfg.get("mode") == "test"
+
+
+def _full_charge_manual_hold(cfg: dict) -> bool:
+    """The manual hold ("Hold charging now") is on: no grid charging until
+    someone turns it off, which may be weeks."""
+    return bool(cfg.get("lg_interlock_enabled") and cfg.get("lg_manual_hold"))
+
+
 def _full_charge_hold_ends(device_sn: str, cfg: dict, entry: dict, now: float, tz) -> float | None:
-    """With no grid run possible, when the car hold of this due period ends:
-    the excess-solar balance window's `balance_max_window_days` (7 if unset)
-    after the period began. None while a grid run can happen."""
-    if _full_charge_grid(cfg):
+    """With no grid run possible (or the manual hold on), when the car hold
+    of this due period ends: the excess-solar balance window's
+    `balance_max_window_days` (7 if unset) after the period began. None
+    while a grid run can happen."""
+    if _full_charge_grid(cfg) and not _full_charge_manual_hold(cfg):
         return None
     try:
         days = int(solar_charge.get_config(device_sn).get("balance_max_window_days") or 0)
@@ -2434,27 +2447,30 @@ def _full_charge_settle(device_sn: str, cfg: dict, history: dict, entry: dict, n
     the duration budget still counts it). A run that reached full stays
     until the smart-charge tick has the plug's OFF confirmed (it holds the
     car meanwhile). Returns the updated entry."""
-    changes: dict = {}
     last_full = history["last_full_ts"]
-    run = entry["run"]
-    if run is not None and (not cfg["full_charge_enabled"] or not _full_charge_grid(cfg)):
-        changes["run"] = None
-    info = full_charge.due_info(enabled=cfg["full_charge_enabled"],
-                                every_months=cfg["full_charge_every_months"],
-                                last_full_ts=last_full, failed_ts=entry["failed_ts"], now=now, tz=tz)
-    if info["due"] and entry["due_since"] is None:
-        changes.update(due_since=now, sun_wait_ts=None)
-    elif not info["due"] and entry["due_since"] is not None:
-        if last_full is not None and last_full >= entry["due_since"]:
-            changes["completed_ts"] = history["episodes"][-1][0] if history["episodes"] else last_full
-            log.info("full charge: %s reached 100%%", device_sn)
-        changes.update(due_since=None, sun_wait_ts=None)
-    if not changes:
-        return entry
+
+    def changes_for(current: dict) -> dict:
+        # Worked out from the entry as stored now (under the state lock when
+        # persisting): a page reading an older copy must not undo the
+        # planner's `sun_wait_ts` or `due_since` written meanwhile.
+        changes: dict = {}
+        if current["run"] is not None and (not cfg["full_charge_enabled"] or not _full_charge_grid(cfg)):
+            changes["run"] = None
+        info = full_charge.due_info(enabled=cfg["full_charge_enabled"],
+                                    every_months=cfg["full_charge_every_months"],
+                                    last_full_ts=last_full, failed_ts=current["failed_ts"], now=now, tz=tz)
+        if info["due"] and current["due_since"] is None:
+            changes.update(due_since=now, sun_wait_ts=None)
+        elif not info["due"] and current["due_since"] is not None:
+            if last_full is not None and last_full >= current["due_since"]:
+                changes["completed_ts"] = history["episodes"][-1][0] if history["episodes"] else last_full
+                log.info("full charge: %s reached 100%%", device_sn)
+            changes.update(due_since=None, sun_wait_ts=None)
+        return changes
+
     if persist:
-        return full_charge.update_state(device_sn, changes,
-                                        clear_run_started=run["started_ts"] if run else None)
-    return {**entry, **changes}
+        return full_charge.update_state(device_sn, mutate=changes_for)
+    return {**entry, **changes_for(entry)}
 
 
 def _full_charge_status(device_sn: str, now: float | None = None, *, persist: bool = True) -> dict:
@@ -2471,9 +2487,17 @@ def _full_charge_status(device_sn: str, now: float | None = None, *, persist: bo
         every_months=cfg["full_charge_every_months"], last_full_ts=history["last_full_ts"],
         failed_ts=entry["failed_ts"], run=entry["run"],
         planned=_FULL_CHARGE_PLANNED.get(device_sn), grid_available=_full_charge_grid(cfg),
-        car_hold_ends_ts=_full_charge_hold_ends(device_sn, cfg, entry, now, tz))
+        car_hold_ends_ts=_full_charge_hold_ends(device_sn, cfg, entry, now, tz),
+        dry_run=_full_charge_dry_run(cfg), failed_reason=entry["failed_reason"])
     return {**status, "completed_ts": entry["completed_ts"],
             "failed_reason": entry["failed_reason"] if status["failed_ts"] else None}
+
+
+def _full_charge_setting_on(device_sn: str | None) -> bool:
+    try:
+        return bool(device_sn) and smart_charge.get_config(device_sn)["full_charge_enabled"] is True
+    except Exception:
+        return False
 
 
 def _full_charge_car_status(device_sn: str) -> dict | None:
@@ -2495,8 +2519,11 @@ def _full_charge_car_hold(device_sn: str) -> dict | None:
 
 
 def _full_charge_events(device_sn: str, now: float) -> list[dict]:
-    """Activity rows: each full charge found, and a run that gave up."""
+    """Activity rows: each full charge found, and a run that gave up; none
+    while the setting is off (the pages then read as they did without it)."""
     try:
+        if not device_sn or not smart_charge.get_config(device_sn)["full_charge_enabled"]:
+            return []
         history = _full_charge_history(device_sn, now)
         entry = full_charge.load_state(device_sn)
     except Exception as error:
@@ -2592,10 +2619,14 @@ def _full_charge_step(device_sn: str, plan, *, cfg: dict, now: float, soc_pct: f
                 or (lg.get("charge_not_before_ts") or 0) > now)
     allowance = (_full_charge_top_off(device_sn, history, capacity_wh, stored_w) if enabled
                  else full_charge.TOP_OFF_ALLOWANCE_H)
+    run = entry["run"] if grid else None
+    packs_quiet = idle_since = None
+    if enabled and run is not None and not full_charge.gave_up(run):
+        packs_quiet, idle_since = _full_charge_run_watch(device_sn, run, now)
     decision = full_charge.decide(
         now=now, tz=tz, enabled=enabled,
         every_months=cfg["full_charge_every_months"], last_full_ts=history["last_full_ts"],
-        failed_ts=entry["failed_ts"], run=entry["run"] if grid else None,
+        failed_ts=entry["failed_ts"], run=run,
         soc_pct=soc_pct, capacity_wh=capacity_wh, stored_w=stored_w, allowance_h=allowance,
         sunrise_ts=sunrise, solar_ts=full_charge.solar_full_ts(hours, now, hold_s=allowance * 3600),
         ceiling_pct=forecast.get("charge_ceiling_pct"), grid_available=grid,
@@ -2603,29 +2634,20 @@ def _full_charge_step(device_sn: str, plan, *, cfg: dict, now: float, soc_pct: f
         pause_until=_full_charge_pause_until(device_sn, now, cfg), hold=hold,
         forecast_hours=hours,
         sun_was_missed=full_charge.sun_missed(entry["sun_wait_ts"], now, allowance),
-        car_hold_ends_ts=_full_charge_hold_ends(device_sn, cfg, entry, now, tz))
+        car_hold_ends_ts=_full_charge_hold_ends(device_sn, cfg, entry, now, tz),
+        planner_wants=plan.action == "on", dry_run=_full_charge_dry_run(cfg),
+        packs_quiet_since=packs_quiet, charger_idle_since=idle_since, failed_reason=entry["failed_reason"])
     if record:
         # "Evaluate now" (a dry run) does not replace what the pages show.
         _FULL_CHARGE_PLANNED[device_sn] = {**decision, "planned_at": now}
-    run = entry["run"]
-    if grid and record and decision["event"] == "started":
-        entry = full_charge.update_state(device_sn, {"run": decision["run"]})
-        log.info("full charge: %s started, about %.1f h", device_sn, decision["estimate_h"])
-    elif grid and record and decision["event"] == "failed":
+    if grid and record:
+        entry = _full_charge_record(device_sn, decision, run, now) or entry
+    if grid and record and decision["state"] == "waiting_for_sun" and decision["sun_ts"]:
+        # The first sun day waited for this due period, kept (under the
+        # state lock) so a day that passes without a full charge counts.
+        sun = decision["sun_ts"]
         entry = full_charge.update_state(
-            device_sn, {"run": None, "failed_ts": now, "failed_reason": decision["reason"], "ended_ts": now},
-            clear_run_started=run["started_ts"] if run else None)
-        log.warning("full charge: %s %s", device_sn, decision["reason"])
-    elif grid and record and run is not None and decision["run"] is None:
-        # No longer due (the interval was changed): the planner carries on.
-        entry = full_charge.update_state(device_sn, {"run": None}, clear_run_started=run["started_ts"])
-    elif grid and record and run is not None and decision["run"] != run:
-        # A hold began or ended: its time does not count toward the safety bound.
-        entry = full_charge.update_state(device_sn, {"run": decision["run"]},
-                                         clear_run_started=run["started_ts"])
-    if (grid and record and decision["state"] == "waiting_for_sun" and decision["sun_ts"]
-            and entry["sun_wait_ts"] is None):
-        entry = full_charge.update_state(device_sn, {"sun_wait_ts": decision["sun_ts"]})
+            device_sn, mutate=lambda current: {} if current["sun_wait_ts"] is not None else {"sun_wait_ts": sun})
     status = full_charge.public({**decision, "completed_ts": entry["completed_ts"]})
     plan.full_charge = status
     if decision["action"] == "on":
@@ -2667,17 +2689,95 @@ def _full_charge_step(device_sn: str, plan, *, cfg: dict, now: float, soc_pct: f
     return decision
 
 
+def _full_charge_record(device_sn: str, decision: dict, run: dict | None, now: float) -> dict | None:
+    """Store what a planner tick's decision did to the run; the entry as
+    stored, or None when nothing changed."""
+    event, after = decision["event"], decision["run"]
+    started = run["started_ts"] if run else None
+
+    def only_for_this_run(changes: dict):
+        return lambda current: (changes if current["run"] is not None
+                                and current["run"].get("started_ts") == started else {})
+
+    if event == "started":
+        log.info("full charge: %s started, about %.1f h", device_sn, decision["estimate_h"])
+        return full_charge.update_state(device_sn, {"run": after})
+    if event == "handed_over":
+        # Given up while the planner wants to charge: the plug stays on as
+        # one run under the planner. The attempt counts as failed now (and
+        # the duration budget counts from here); the run stays, holding the
+        # car, until an OFF is confirmed.
+        log.warning("full charge: %s %s", device_sn, decision["reason"])
+        return full_charge.update_state(device_sn, mutate=only_for_this_run({
+            "run": after, "failed_ts": after["failed_ts"], "failed_reason": after["failed_reason"],
+            "ended_ts": now}))
+    if run is None or after == run:
+        return None
+    if event == "failed":
+        # Given up: the run keeps the reason until its OFF is confirmed.
+        log.warning("full charge: %s %s", device_sn, decision["reason"])
+    # A hold began or ended (its time does not count toward the safety
+    # bound), or the run is no longer due (the interval was changed: the
+    # planner carries on).
+    return full_charge.update_state(device_sn, {"run": after}, clear_run_started=started)
+
+
+def _full_charge_run_watch(device_sn: str, run: dict, now: float) -> tuple[float | None, float | None]:
+    """(packs_quiet_since, charger_idle_since) for a run that is charging:
+    the last pack reading when the packs have stopped reporting (none for
+    PACK_QUIET_S), and when the battery stopped taking charge since the run
+    (re)started, from the minute samples. (None, None) while packs report."""
+    with state.energy._conn() as connection:
+        last_pack = connection.execute(
+            "SELECT MAX(ts) FROM battery_packs WHERE parent_sn=? AND ts<=?", (device_sn, now)).fetchone()[0]
+        if (last_pack is None or now - last_pack < full_charge.PACK_QUIET_S
+                or now - last_pack > full_charge.PACK_MEMORY_S):
+            return None, None
+        since = max(float(run["started_ts"]), float(run.get("resumed_ts") or 0))
+        rows = connection.execute(
+            """SELECT bucket, last_battery_pct,
+                      CASE WHEN last_input_w IS NULL AND last_ac_input_w IS NULL THEN NULL
+                           ELSE MAX(COALESCE(last_input_w, 0),
+                                    COALESCE(last_ac_input_w, 0) + COALESCE(last_solar_w, 0))
+                      END
+                 FROM samples WHERE device_sn=? AND bucket>=? AND bucket<=? ORDER BY bucket""",
+            (device_sn, int(max(since, now - 12 * 3600)), int(now))).fetchall()
+    if not rows or now - rows[-1][0] > 300:
+        return float(last_pack), None
+    return float(last_pack), full_charge.charger_idle_since([tuple(row) for row in rows], since)
+
+
 def _full_charge_after_command(device_sn: str, decision: dict | None, *, action: str,
                                executed: bool, now: float) -> None:
-    """A run that reached full ends once the plug's OFF is confirmed: only
-    then is the car allowed again (car 1.3 kW + grid charging 0.94 kW + home
-    0.46 kW is far above what the outlet supplies)."""
-    if not (decision and decision.get("event") == "completed" and executed and action == "off"):
+    """A run that has ended (full, given up, or handed to the planner) is
+    cleared once an OFF is confirmed: only then is the car allowed again
+    (car 1.3 kW + grid charging 0.94 kW + home 0.46 kW is far above what the
+    outlet supplies). A run given up records its failure then."""
+    run = (decision or {}).get("run")
+    if not (decision and decision.get("stopping") and run and executed and action == "off"):
         return
-    run = decision.get("run") or {}
-    full_charge.update_state(device_sn, {"run": None, "ended_ts": now},
-                             clear_run_started=run.get("started_ts"))
-    log.info("full charge: %s full; grid charging off", device_sn)
+    changes: dict = {"run": None}
+    if decision.get("event") == "completed":
+        changes["ended_ts"] = now
+        log.info("full charge: %s full; grid charging off", device_sn)
+    elif full_charge.gave_up(run) and not full_charge.handed_over(run):
+        changes.update(failed_ts=run["failed_ts"], failed_reason=run.get("failed_reason"), ended_ts=now)
+    started = run.get("started_ts")
+    full_charge.update_state(device_sn, mutate=lambda current: (
+        changes if current["run"] is not None and current["run"].get("started_ts") == started else {}))
+
+
+def _full_charge_restart_not_before(device_sn: str, now: float, config: dict,
+                                    ended_ts: float | None) -> float | None:
+    """An hour after a full charge switched the plug off (at full, or giving
+    up), while that is under an hour ago: the planner starts no charge
+    before then, so a stop is never followed by a restart minutes later."""
+    from smart_charge_schedule import MIN_PAUSE_S
+
+    if not ended_ts or not 0 <= now - ended_ts < MIN_PAUSE_S + 1200:
+        return None
+    until = _full_charge_pause_until(device_sn, now, config)
+    return until if until is not None and until - MIN_PAUSE_S >= ended_ts - 1 else None
 
 
 async def _smart_charge_evaluate(record: bool = True,
@@ -2824,6 +2924,8 @@ async def _smart_charge_evaluate(record: bool = True,
             device_sn, now=now, sunrise=sunrise, config=cfg)
         charging_now = _smart_charge_run_active(
             device_sn, now=now, sunrise=sunrise, config=cfg)
+        restart_not_before = (None if charging_now else _full_charge_restart_not_before(
+            device_sn, now, cfg, full_run_ended))
     except Exception as error:
         log.warning("smart_charge duration history unavailable; skipping control: %s", error)
         return smart_charge.Plan(action="skip", reason="charging duration history unavailable",
@@ -2846,7 +2948,8 @@ async def _smart_charge_evaluate(record: bool = True,
         capacity_wh=capacity,
         tz_offset_seconds=tz_off,
         now_ts=now,
-        charge_not_before_ts=(lg_context or {}).get("charge_not_before_ts"),
+        charge_not_before_ts=max([ts for ts in ((lg_context or {}).get("charge_not_before_ts"),
+                                                restart_not_before) if ts is not None], default=None),
         charging_unavailable=(lg_context or {}).get("timing_uncertain", False),
         elapsed_on_seconds=elapsed_on_seconds,
         committed_until_ts=committed_until_ts,
@@ -3289,11 +3392,14 @@ def _balance_due_for(device_sn: str, cfg: dict, main_soc: float | None):
     """Returns (balance_due, days_since_full, pack_spread_pp, stalled_days,
     full_charge) for the pack-balance gate.
 
-    A periodic full charge (smart-charge `full_charge_enabled`) that is due
-    or running opens the window first, whatever this controller's own
-    balance settings say: it is the one place the car is held off.
-    `full_charge` is then its status (for the reason) and `days_since_full`
-    counts from its last full charge (main and every pack at 100%).
+    With the periodic full charge on (smart-charge `full_charge_enabled`,
+    "Charge to 100% regularly") it REPLACES this controller's own balance
+    rule (the owner's decision, 2026-12-04): the car is held only while the
+    full charge holds it (due or running, at most a week of each due period
+    without a grid run), and the calendar and spread triggers below and
+    their stall window do not apply. `full_charge` is then its status (for
+    the reason) and `days_since_full` counts from its last full charge
+    (main and every pack at 100%). With it off, the rule below is as before.
 
     Two triggers open the window, each independently disabled with a 0:
     the calendar (`balance_every_days` since the main unit last reported
@@ -3309,15 +3415,14 @@ def _balance_due_for(device_sn: str, cfg: dict, main_soc: float | None):
     """
     packs = state.battery_packs_by_sn.get(device_sn or "", [])
     spread_pp = solar_charge.pack_soc_spread_pp(packs)
-    full = _full_charge_car_status(device_sn)
-    if full_charge.holds_car(full):
-        last = full.get("last_full_ts")
-        return (True, None if last is None else (time.time() - last) / 86400.0,
-                spread_pp, None, full)
-    # A full charge found by full_charge (main and every pack at 100%, or the
-    # BMS finished on the grid at 99%) also closes this controller's own
-    # window, which looks at the main unit alone.
-    full_charge_last = full.get("last_full_ts") if full else None
+    if _full_charge_setting_on(device_sn):
+        _balance_window_closed(device_sn)
+        full = _full_charge_car_status(device_sn)
+        last = full.get("last_full_ts") if full else None
+        days = None if last is None else (time.time() - last) / 86400.0
+        if full_charge.holds_car(full):
+            return True, days, spread_pp, None, full
+        return False, days, spread_pp, None, None
     # Age-blind pre-check: only worth the last-full lookup below if some
     # trigger could still fire. The age-aware answer comes after it.
     spread_wide = solar_charge.spread_trigger_fired(cfg, spread_pp)
@@ -3352,8 +3457,6 @@ def _balance_due_for(device_sn: str, cfg: dict, main_soc: float | None):
             _BALANCE_LAST_FULL[device_sn] = (now, lf)
             cached = _BALANCE_LAST_FULL[device_sn]
     last_full = cached[1]
-    if full_charge_last is not None and (last_full is None or full_charge_last > last_full):
-        last_full = full_charge_last
     days = None if last_full is None else (now - last_full) / 86400.0
     # No full charge in the lookback → overdue by definition (when the
     # calendar trigger is enabled at all).
@@ -3787,6 +3890,7 @@ async def _solar_charge_evaluate(record: bool = True,
             balance_stalled_days=balance_stalled_days,
             full_charge_due=full_charge_hold is not None,
             full_charge_reason=(full_charge_hold or {}).get("reason"),
+            full_charge_stopping=bool((full_charge_hold or {}).get("stopping")),
         )
         plan = solar_charge.gate_min_hold(
             plan,
@@ -5210,15 +5314,19 @@ def api_smart_charge_get(device_sn: str | None = None):
         "device_sn": device_sn,
         "config": cfg,
         "conflicting_rules": _smart_charge_rule_conflicts(cfg, device_sn),
-        "full_charge": _full_charge_public(device_sn),
+        "full_charge": _full_charge_public(device_sn, when_off=True),
     }
 
 
-def _full_charge_public(device_sn: str | None) -> dict | None:
-    """The full-charge status for a page, or None where it does not apply."""
+def _full_charge_public(device_sn: str | None, *, when_off: bool = False) -> dict | None:
+    """The full-charge status for a page, or None where it does not apply:
+    while the setting is off only the grid-charging form asks (`when_off`),
+    for its line ("Last full charge: ..." / "due as soon as this is on")."""
     if not device_sn or _is_home_device(device_sn):
         return None
     try:
+        if not when_off and not _full_charge_setting_on(device_sn):
+            return None
         return full_charge.public(_full_charge_status(device_sn))
     except Exception as error:
         log.debug("full charge status unavailable for %s: %s", device_sn, error)
@@ -5281,7 +5389,7 @@ async def api_smart_charge_set(req: Request, device_sn: str | None = None):
         "config": saved,
         "conflicting_rules": _smart_charge_rule_conflicts(saved, device_sn),
         # The first history scan reads up to 400 days: not on the event loop.
-        "full_charge": await asyncio.to_thread(_full_charge_public, device_sn),
+        "full_charge": await asyncio.to_thread(lambda: _full_charge_public(device_sn, when_off=True)),
     }
 
 
@@ -5758,6 +5866,9 @@ def _alert_facts(summary: dict[str, Any]) -> dict[str, Any]:
 
 
 FULL_CHARGE_DONE_ALERT_S = 12 * 3600
+# An ended full charge keeps the car held until the grid plug confirms OFF
+# (protective: the plug may really be on). Past this, say so.
+FULL_CHARGE_PLUG_STUCK_S = 30 * 60
 
 
 def _full_charge_alerts_wanted(device_sn: str | None) -> bool:
@@ -5778,7 +5889,21 @@ def _full_charge_for_alerts(summary: dict[str, Any]) -> dict | None:
         return None
     done = status.get("completed_ts")
     recent = done is not None and 0 <= time.time() - done < FULL_CHARGE_DONE_ALERT_S
-    return {**status, "done_ts": done if recent and status.get("enabled") else None}
+    return {**status, "done_ts": done if recent and status.get("enabled") else None,
+            "plug_stuck_ts": _full_charge_plug_stuck_ts(summary.get("device_sn"), status)}
+
+
+def _full_charge_plug_stuck_ts(device_sn: str | None, status: dict) -> float | None:
+    """When a full charge ended (full, or given up) whose OFF the grid plug
+    has not confirmed for FULL_CHARGE_PLUG_STUCK_S; None otherwise (and
+    while the planner has the plug after a hand-over)."""
+    if not device_sn or not status.get("stopping"):
+        return None
+    run = full_charge.load_state(device_sn)["run"]
+    if run is None or full_charge.handed_over(run):
+        return None
+    since = run.get("failed_ts") if full_charge.gave_up(run) else status.get("completed_ts")
+    return since if since is not None and time.time() - since >= FULL_CHARGE_PLUG_STUCK_S else None
 
 
 async def _live_activity_tick(memory: dict[str, Any], config: dict[str, Any],
@@ -5862,11 +5987,11 @@ async def _alerts_tick(now: float | None = None) -> list[alerts.Alert]:
     memory = _alerts_memory()
     config = alerts.get_config()
     before = json.dumps([memory[k] for k in ("memory", "live", "widgets", "daily")], sort_keys=True)
-    summary = api_app_summary()
+    # The summary reaches the full-charge history (the first scan after a
+    # restart reads up to 400 days): not on the event loop.
+    summary = await asyncio.to_thread(api_app_summary)
     to_send: list[alerts.Alert] = []
     if config["enabled"]:
-        if _full_charge_alerts_wanted(summary.get("device_sn")):
-            await _full_charge_warm(summary.get("device_sn"))
         current = alerts.conditions(_alert_facts(summary), config, alerts.active_rules(memory["memory"]))
         to_send = alerts.step(memory["memory"], current, now)
         for alert in to_send:

@@ -68,6 +68,7 @@ RULES: dict[str, tuple[str, dict[str, Any]]] = {
     "forecast_drift": ("Forecast has been off for several days", {"enabled": True}),
     "full_charge_done": ("Full charge done", {"enabled": True}),
     "full_charge_failed": ("Full charge could not reach 100%", {"enabled": True}),
+    "full_charge_plug": ("Grid plug did not switch off after a full charge", {"enabled": True}),
 }
 OPTION_RANGES = {"threshold_pct": (5, 95), "after_min": (1, 1440)}
 
@@ -289,6 +290,12 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
             "full_charge_failed", "Full charge could not reach 100%",
             _sentence(full.get("reason")) or "The battery did not reach 100%.",
             page="charging", key=str(int(full["failed_ts"])) if full.get("failed_ts") else "not_possible")
+    if on("full_charge_plug") and full.get("plug_stuck_ts"):
+        found["full_charge_plug"] = Alert(
+            "full_charge_plug", "Grid plug did not switch off",
+            "The full charge has ended, but the grid charging plug has not confirmed it is off. "
+            "Car charging stays off until it does.",
+            page="charging", key=str(int(full["plug_stuck_ts"])))
 
     return found
 

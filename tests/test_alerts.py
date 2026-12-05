@@ -542,3 +542,15 @@ def test_full_charge_alerts_can_be_switched_off_like_the_others(config):
     saved = alerts.set_config({"rules": {"full_charge_failed": {"enabled": False}}})
     assert saved["rules"]["full_charge_failed"] == {"enabled": False}
     assert alerts.RULES["full_charge_done"][0] == "Full charge done"
+
+
+def test_a_grid_plug_that_does_not_confirm_off_after_a_full_charge_is_an_alert(config):
+    full = {"enabled": True, "state": "idle", "plug_stuck_ts": 1_800_000_000}
+    alert = alerts.conditions(_facts(full_charge=full), config)["full_charge_plug"]
+    assert (alert.title, alert.priority, alert.page, alert.key) == (
+        "Grid plug did not switch off", "default", "charging", "1800000000")
+    assert alert.message == ("The full charge has ended, but the grid charging plug has not confirmed it is off. "
+                             "Car charging stays off until it does.")
+    assert "full_charge_plug" not in alerts.conditions(_facts(full_charge={**full, "plug_stuck_ts": None}), config)
+    config["rules"]["full_charge_plug"]["enabled"] = False
+    assert alerts.conditions(_facts(full_charge=full), config) == {}

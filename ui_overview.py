@@ -343,7 +343,8 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
 
 
 FULL_CHARGE_KEYS = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state",
-                    "starts_ts", "estimate_h", "reason", "sun_ts", "failed_ts", "car_released")
+                    "starts_ts", "estimate_h", "reason", "sun_ts", "failed_ts", "car_released",
+                    "stopping", "paused", "dry_run")
 
 
 def merge_activity(events: list[dict], extra, since_ts: float | None) -> list[dict]:

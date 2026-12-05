@@ -38,7 +38,7 @@ test('the form has the two settings with their wording and limits', () => {
   const every = smart.find((s) => s.key === 'full_charge_every_months');
   assert.equal(check.type, 'check');
   assert.equal(check.label, 'Charge to 100% regularly');
-  assert.equal(check.hint, 'Lets the battery reach 100% now and then so the packs balance. Solar counts; the grid finishes it when the sun can\'t, in one long charge. The car is not charged from excess solar while it is due.');
+  assert.equal(check.hint, 'Lets the battery reach 100% now and then so the packs balance. Solar counts; the grid finishes it when the sun can\'t, in one long charge. The car is not charged from excess solar while it is due. It replaces the car page\'s own balance rule.');
   assert.equal(every.label, 'Full charge every');
   assert.equal(every.unit, 'months');
   assert.deepEqual([every.min, every.max, every.whole], [1, 12, true]);
@@ -119,4 +119,50 @@ test('the next-charge card says when the full charge runs', () => {
   // A planner block ahead of it is still the next charge.
   assert.equal(next({ full_charge: { state: 'scheduled', starts_ts: 5000 }, charging_now: false, blocks: [{ start: 500, end: 900 }] }, clock), null);
   assert.equal(next({ full_charge: null, charging_now: true, blocks: [] }, clock), null);
+});
+
+test('the line under the form: test mode shows what it would do', () => {
+  const dry = { ...base, due: true, dry_run: true };
+  assert.equal(line({ ...dry, state: 'scheduled', starts_ts: at('2026-12-04T23:10:00-08:00'), estimate_h: 7.94 }, PST),
+    'Test mode: would charge to 100% from 11:10 PM, about 7.9 h.');
+  assert.equal(line({ ...dry, state: 'waiting_for_sun', sun_ts: at('2026-12-05T13:00:00-08:00') }, PST),
+    'Test mode: would wait for the sun on Saturday.');
+  assert.equal(line({ ...dry, state: 'scheduled' }, PST), 'Test mode: the start time is set at the next plan check.');
+});
+
+test('the line under the form: paused by the hold, the plug switching off, the packs quiet', () => {
+  const run = { ...base, due: true, state: 'charging', starts_ts: at('2026-12-04T23:10:00-08:00'), estimate_h: 19 };
+  assert.equal(line({ ...run, paused: true }, PST),
+    'Due now: the charge to 100% is paused by the hold; it carries on when the hold ends.');
+  assert.equal(line({ ...run, paused: true, car_released: true,
+    reason: 'full charge due: grid charging is on hold, so the car is charging again' }, PST),
+  'Full charge due: grid charging is on hold, so the car is charging again.');
+  assert.equal(line({ ...base, stopping: true }, PST), 'Full charge done: grid charging is switching off.');
+  const quiet = { ...base, state: 'could_not_finish', failed_ts: at('2026-12-04T09:00:00-08:00'),
+    due_ts: at('2026-12-11T09:00:00-08:00'),
+    reason: 'full charge could not confirm 100% (pack readings missing); trying again on Dec 11' };
+  assert.equal(line(quiet, PST),
+    'Full charge stopped: the packs stopped reporting, so 100% could not be confirmed. Trying again on Dec 11.');
+});
+
+test('the excess-solar status line: test mode, the plug switching off, a hold', () => {
+  const hold = fn(rules, 'solarHoldText');
+  assert.equal(hold({ ...base, due: true, state: 'scheduled', dry_run: true }), '');
+  assert.equal(hold({ ...base, stopping: true }),
+    'Car charging is held off until grid charging has switched off after the full charge.');
+  assert.equal(hold({ ...base, due: true, state: 'charging', paused: true }),
+    'Car charging is held off: the charge to 100% is paused by the hold.');
+  assert.equal(hold({ ...base, due: true, state: 'charging', paused: true, car_released: true }),
+    'Full charge due: grid charging is on hold, so the car is charging again.');
+});
+
+test('the excess-solar page says the full charge replaces its balance settings while it is on', () => {
+  const note = fn(rules, 'solarBalanceNote');
+  assert.equal(note({ ...base, enabled: true }),
+    '"Charge to 100% regularly" (Grid charging page) is on, so it replaces these balance settings: the car waits only while that full charge is due.');
+  assert.equal(note(null), '');
+  assert.equal(note({ ...base, enabled: false }), '');
+  // It sits in the advanced settings just before the first balance field.
+  assert.match(rules, /const balanceAt = adv\.findIndex\(\(s\) => s\.key\.startsWith\('balance_'\)\);/);
+  assert.match(rules, /if \(note && balanceAt >= 0\) advanced\.splice\(balanceAt, 0, el\('p', \{ class: 'muted small', text: note \}\)\);/);
 });

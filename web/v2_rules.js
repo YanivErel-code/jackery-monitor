@@ -9,6 +9,7 @@
   let smart = null;      // config as the server last returned it
   let smartFull = null;  // where the periodic full charge stands
   let solar = null;
+  let solarFull = null;  // the full charge as the excess-solar status last gave it (null while off)
   let plugs = [];
   let appliances = [];
   let rules = [];
@@ -94,7 +95,7 @@
     { key: 'claude_enabled', type: 'check', label: 'AI explanation on each decision', hint: 'Uses the AI provider chosen in Settings.' },
     { key: 'lg_interlock_enabled', type: 'check', label: 'Hold charging during laundry', hint: 'Keeps the charger off while a chosen washer or dryer is running.' },
     { key: 'lg_manual_hold', type: 'check', label: 'Hold charging now', hint: 'A manual hold. Charging stays off until you turn this off.' },
-    { key: 'full_charge_enabled', type: 'check', label: 'Charge to 100% regularly', hint: 'Lets the battery reach 100% now and then so the packs balance. Solar counts; the grid finishes it when the sun can\'t, in one long charge. The car is not charged from excess solar while it is due.' },
+    { key: 'full_charge_enabled', type: 'check', label: 'Charge to 100% regularly', hint: 'Lets the battery reach 100% now and then so the packs balance. Solar counts; the grid finishes it when the sun can\'t, in one long charge. The car is not charged from excess solar while it is due. It replaces the car page\'s own balance rule.' },
     { key: 'full_charge_every_months', label: 'Full charge every', unit: 'months', min: 1, max: 12, whole: true },
   ].map((s) => ({ ...s, form: 'smart' }));
 
@@ -116,12 +117,28 @@
     const last = fc.last_full_ts ? 'Last full charge: ' + date(fc.last_full_ts) + '.' : '';
     if (!fc.enabled) return last || 'No full charge in the recorded history: due as soon as this is on.';
     if (fc.state === 'could_not_finish') {
-      return fc.failed_ts && fc.due_ts
-        ? 'Full charge stopped: could not reach 100%. Trying again on ' + date(fc.due_ts) + '.'
-        : sentence(fc.reason) || 'The battery cannot reach 100% at the moment.';
+      if (fc.failed_ts && fc.due_ts) {
+        return /pack readings missing|packs have not reported/.test(fc.reason || '')
+          ? 'Full charge stopped: the packs stopped reporting, so 100% could not be confirmed. Trying again on ' + date(fc.due_ts) + '.'
+          : 'Full charge stopped: could not reach 100%. Trying again on ' + date(fc.due_ts) + '.';
+      }
+      return sentence(fc.reason) || 'The battery cannot reach 100% at the moment.';
+    }
+    if (fc.stopping) return 'Full charge done: grid charging is switching off.';
+    if (fc.due && fc.dry_run) {
+      if (fc.state === 'waiting_for_sun' && fc.sun_ts) return 'Test mode: would wait for the sun on ' + DAYS[at(fc.sun_ts).getUTCDay()] + '.';
+      if (fc.state === 'scheduled' && fc.starts_ts) {
+        return 'Test mode: would charge to 100% from ' + time(fc.starts_ts) + (fc.estimate_h ? ', about ' + hours(fc.estimate_h) : '') + '.';
+      }
+      return 'Test mode: the start time is set at the next plan check.';
     }
     if (fc.due) {
-      if (fc.car_released) return 'Full charge due: grid charging is off, so the car is charging again.';
+      if (fc.car_released) {
+        return fc.paused || /on hold/.test(fc.reason || '')
+          ? 'Full charge due: grid charging is on hold, so the car is charging again.'
+          : 'Full charge due: grid charging is off, so the car is charging again.';
+      }
+      if (fc.paused) return 'Due now: the charge to 100% is paused by the hold; it carries on when the hold ends.';
       if (fc.state === 'waiting_for_sun') {
         return fc.sun_ts ? 'Due now: waiting for the sun on ' + DAYS[at(fc.sun_ts).getUTCDay()] + '.'
           : 'Due now: waiting for the sun, as grid charging is not on.';
@@ -137,11 +154,26 @@
 
   // The excess-solar status line names a full charge that holds the car off.
   function solarHoldText(fc) {
-    if (fc && fc.enabled && fc.due && fc.car_released) return 'Full charge due: grid charging is off, so the car is charging again.';
-    if (!fc || !fc.enabled || !fc.due || !['waiting_for_sun', 'scheduled', 'charging'].includes(fc.state)) return '';
+    if (!fc || !fc.enabled || fc.dry_run) return '';
+    if (fc.stopping) return 'Car charging is held off until grid charging has switched off after the full charge.';
+    if (fc.due && fc.car_released) {
+      return fc.paused || /on hold/.test(fc.reason || '')
+        ? 'Full charge due: grid charging is on hold, so the car is charging again.'
+        : 'Full charge due: grid charging is off, so the car is charging again.';
+    }
+    if (!fc.due || !['waiting_for_sun', 'scheduled', 'charging'].includes(fc.state)) return '';
+    if (fc.paused) return 'Car charging is held off: the charge to 100% is paused by the hold.';
     return fc.state === 'charging'
       ? 'Car charging is held off: the battery is charging to 100% so the packs balance.'
       : 'Car charging is held off until the battery reaches 100%: a full charge is due.';
+  }
+
+  // Where the balance settings are: "Charge to 100% regularly" replaces
+  // them while it is on (the owner's decision, 2026-12-04).
+  function solarBalanceNote(fc) {
+    return fc && fc.enabled
+      ? '"Charge to 100% regularly" (Grid charging page) is on, so it replaces these balance settings: the car waits only while that full charge is due.'
+      : '';
   }
 
   function renderSmart() {
@@ -205,7 +237,12 @@
     if (!solar) { $('solar-form').replaceChildren(el('p', { class: 'muted', text: 'Loading…' })); return; }
     const main = SOLAR.slice(0, SOLAR_MAIN.length), adv = SOLAR.slice(SOLAR_MAIN.length);
     const open = $('solar-form').querySelector('details')?.open;
-    const more = el('details', {}, el('summary', { text: 'Advanced settings' }), ...adv.map((s) => control(s, solar[s.key])));
+    if (statusPayload) solarFull = statusPayload.full_charge || null;
+    const note = solarBalanceNote(solarFull);
+    const advanced = adv.map((s) => control(s, solar[s.key]));
+    const balanceAt = adv.findIndex((s) => s.key.startsWith('balance_'));
+    if (note && balanceAt >= 0) advanced.splice(balanceAt, 0, el('p', { class: 'muted small', text: note }));
+    const more = el('details', {}, el('summary', { text: 'Advanced settings' }), ...advanced);
     more.open = !!open;
     $('solar-form').replaceChildren(...main.map((s) => control(s, solar[s.key])), more);
     if (statusPayload) {

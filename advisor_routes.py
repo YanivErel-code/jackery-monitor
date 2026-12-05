@@ -383,6 +383,32 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-05T06:00:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 2. With full_charge_enabled ON it "
+                "REPLACES the excess-solar controller's own balance rule "
+                "(balance_every_days, balance_spread_trigger_pp and its stall "
+                "window hold nothing; car-diversion reasons starting 'pack-"
+                "balance window' only appear with it OFF). Test mode is a dry "
+                "run: reasons say 'would charge to 100% from ...', no run, no "
+                "plug, no car hold. A run that reaches its safety bound while "
+                "the planner wants to charge keeps the plug on as one run "
+                "('...; grid charging carries on as planned'); otherwise it "
+                "switches off, re-sending the OFF until confirmed, and the car "
+                "waits for that OFF. After any full-charge OFF the planner "
+                "starts no charge for an hour (charge_not_before_ts). After a "
+                "laundry or manual hold the bound is re-based on what is left "
+                "to charge. A run whose pack readings stopped ends once the "
+                "battery takes under 50 W for 20 minutes ('the packs have not "
+                "reported since ..., so 100% could not be confirmed'). The "
+                "20-minute BMS-finished rule now also needs 200 W or more "
+                "earlier in the same grid-on span. A manual hold left on "
+                "releases the car after balance_max_window_days of the due "
+                "period."
+            ),
+        },
+        {
             "ts_iso": "2026-12-04T22:00:00+00:00",
             "subsystem": "smart_charge/solar_charge",
             "summary": (

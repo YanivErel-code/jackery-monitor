@@ -568,6 +568,7 @@ def compute_plan(
     balance_stalled_days: float | None = None,
     full_charge_due: bool = False,
     full_charge_reason: str | None = None,
+    full_charge_stopping: bool = False,
     now_ts: float | None = None,
 ) -> Plan:
     """Pure decision function. All inputs explicit; no globals read.
@@ -627,6 +628,8 @@ def compute_plan(
             charge to 100% (full_charge.py) is due or running. The caller
             passes balance_due=True with it; the reason then names the full
             charge (`full_charge_reason` says what it is waiting for).
+        full_charge_stopping: that full charge has ended (full, or given
+            up) and the car waits only for grid charging to be confirmed off.
         now_ts: clock injection for tests; defaults to time.time().
     """
     now = float(now_ts if now_ts is not None else time.time())
@@ -692,11 +695,9 @@ def compute_plan(
         why = (full_charge_reason or "").strip() or "full charge to 100% due"
         if not why.startswith("full charge"):
             why = "full charge due: " + why
-        return _plan(
-            "off",
-            f"{why} — car charging held OFF until the battery reaches 100% "
-            "so the packs can balance",
-        )
+        until = ("grid charging is confirmed off" if full_charge_stopping
+                 else "the battery reaches 100% so the packs can balance")
+        return _plan("off", f"{why} — car charging held OFF until {until}")
 
     # Hard yield to grid charging. Comes BEFORE the forecast check so
     # it wins even when the projection says we have headroom — the
