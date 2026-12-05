@@ -352,7 +352,9 @@ def test_a_gap_in_pack_data_does_not_make_main_alone_full(monitor):
     add_minutes(monitor, start, 15, packs=85)
     add_minutes(monitor, start + 15 * 60, 165, packs=None)
     assert monitor._full_charge_history("MAIN", NOW)["last_full_ts"] is None
-    # The packs went quiet hours before main reached 100: still not full.
+
+
+def test_packs_that_went_quiet_hours_before_main_reached_100_still_count(monitor):
     later = NOW - 86400
     add_minutes(monitor, later - 6 * 3600, 240, main=95, packs=85)
     add_minutes(monitor, later, 30, packs=None)
