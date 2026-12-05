@@ -1258,3 +1258,19 @@ async def test_a_plug_that_does_not_confirm_off_for_half_an_hour_is_reported(mon
     advance(monitor, monkeypatch, NOW + 3600 + 1800)
     assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] == NOW + 3600
     assert monitor._full_charge_car_hold("MAIN") is not None          # still protective
+
+
+async def test_a_give_up_waiting_for_its_off_is_kept_when_grid_charging_is_switched_off(monitor, monkeypatch):
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    limit = monitor.full_charge.run_limit_s(plan.full_charge["estimate_h"])
+    monitor.toggle.return_value = {"is_on": True}            # the OFF is not confirmed
+    advance(monitor, monkeypatch, NOW + limit + 1)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert state_file(monitor)["run"]["failed_ts"] == NOW + limit + 1
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "mode": "off"}, device_sn="MAIN")
+    advance(monitor, monkeypatch, NOW + limit + 60)
+    status = monitor._full_charge_status("MAIN")
+    entry = state_file(monitor)
+    assert entry["run"] is None and entry["failed_ts"] == NOW + limit + 1
+    assert entry["failed_reason"].startswith("full charge stopped: could not reach 100%")
+    assert status["state"] == "could_not_finish" and status["due"] is False

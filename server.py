@@ -2454,11 +2454,16 @@ def _full_charge_settle(device_sn: str, cfg: dict, history: dict, entry: dict, n
         # persisting): a page reading an older copy must not undo the
         # planner's `sun_wait_ts` or `due_since` written meanwhile.
         changes: dict = {}
-        if current["run"] is not None and (not cfg["full_charge_enabled"] or not _full_charge_grid(cfg)):
+        run = current["run"]
+        if run is not None and (not cfg["full_charge_enabled"] or not _full_charge_grid(cfg)):
             changes["run"] = None
+            if full_charge.gave_up(run) and not full_charge.handed_over(run):
+                # It had given up and was waiting for its OFF: keep the failure.
+                changes.update(failed_ts=run["failed_ts"], failed_reason=run.get("failed_reason"))
         info = full_charge.due_info(enabled=cfg["full_charge_enabled"],
                                     every_months=cfg["full_charge_every_months"],
-                                    last_full_ts=last_full, failed_ts=current["failed_ts"], now=now, tz=tz)
+                                    last_full_ts=last_full, failed_ts=changes.get("failed_ts", current["failed_ts"]),
+                                    now=now, tz=tz)
         if info["due"] and current["due_since"] is None:
             changes.update(due_since=now, sun_wait_ts=None)
         elif not info["due"] and current["due_since"] is not None:
