@@ -967,16 +967,20 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
                     stretches.append([bucket, bucket])
             packs: list[tuple] = []
             commands: list[tuple] = []
+            loaded_until = None
             for start, end in stretches:
                 # Each pack's last word before the stretch says which packs
                 # the device has, so a gap in pack data never makes the main
-                # unit alone "full".
+                # unit alone "full". Rows up to the previous stretch's end
+                # are loaded already.
+                since = start - pad - full_charge.PACK_MEMORY_S
                 packs += [tuple(row) for row in c.execute(
                     """SELECT MAX(ts), pack_sn, soc_pct FROM battery_packs
-                        WHERE parent_sn = ? AND ts >= ? AND ts < ?
+                        WHERE parent_sn = ? AND ts > ? AND ts < ?
                         GROUP BY pack_sn""",
-                    (device_sn, start - pad - full_charge.PACK_MEMORY_S, start - pad),
+                    (device_sn, since if loaded_until is None else max(since, loaded_until), start - pad),
                 ).fetchall()]
+                loaded_until = end + pad
                 packs += [tuple(row) for row in c.execute(
                     """SELECT ts, pack_sn, soc_pct FROM battery_packs
                         WHERE parent_sn = ? AND ts >= ? AND ts <= ?""",
