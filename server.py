@@ -2346,6 +2346,18 @@ _NO_FULL_HISTORY: dict = {"episodes": [], "last_full_ts": None}
 _FULL_CHARGE_PLANNED: dict[str, dict] = {}
 # Measured BMS top-off allowance per full charge (episode start -> hours or None).
 _FULL_CHARGE_TOP_OFF: dict[tuple[str, int], float | None] = {}
+# One grid-plug command at a time per device: a planner tick's command and
+# the OFF a settings change sends as smart charge leaves active mode
+# (_full_charge_left_active) take this lock in turn.
+_SMART_CHARGE_PLUG_LOCKS: dict[str, asyncio.Lock] = {}
+# The second the last recorded tick that took that lock is stamped with (its
+# decision row may be written after the settings change's OFF row: Claude's
+# narration comes in between). That OFF is stamped after it, so it sorts last.
+_SMART_CHARGE_PLUG_TICK_AT: dict[str, int] = {}
+
+
+def _smart_charge_plug_lock(device_sn: str) -> asyncio.Lock:
+    return _SMART_CHARGE_PLUG_LOCKS.setdefault(device_sn, asyncio.Lock())
 
 
 def _full_charge_tz(now: float):
@@ -2863,9 +2875,17 @@ async def _full_charge_left_active(device_sn: str, before: dict, after: dict) ->
     held while the last executed grid command is ON, and the "Grid plug did
     not switch off" alert counts from it. A run handed over to the planner
     is the planner's charge: it keeps the week's wait (`plug_left_on_ts`,
-    see _full_charge_settle)."""
+    see _full_charge_settle).
+
+    It takes the plug lock in turn with the planner tick's command: a tick
+    whose ON is on the wire finishes first, and this OFF follows it."""
     if before.get("mode") != "active" or after.get("mode") == "active":
         return
+    async with _smart_charge_plug_lock(device_sn):
+        await _full_charge_left_active_locked(device_sn, before)
+
+
+async def _full_charge_left_active_locked(device_sn: str, before: dict) -> None:
     run = full_charge.load_state(device_sn)["run"]
     if run is None or full_charge.handed_over(run):
         return
@@ -2885,8 +2905,11 @@ async def _full_charge_left_active(device_sn: str, before: dict, after: dict) ->
         if not executed:
             log.warning("full charge: %s grid plug %s did not confirm OFF as smart charge left active mode",
                         device_sn, host)
+        # After the second of the tick that held the plug before this OFF:
+        # that tick's row, written later or not, sorts before it.
+        decided_at = max(int(now), _SMART_CHARGE_PLUG_TICK_AT.get(device_sn, -1) + 1)
         state.energy.record_smart_charge_decision(
-            device_sn, {"decided_at": int(now), "mode": "active", "action": "off",
+            device_sn, {"decided_at": decided_at, "mode": "active", "action": "off",
                         "reason": full_charge.LEFT_ACTIVE_REASON},
             executed=executed, input_snapshot={"actuation": actuation})
 
@@ -3211,49 +3234,62 @@ async def _smart_charge_evaluate(record: bool = True,
         plan.charge_verification = verification
         if verification.get("warning"):
             plan.warnings = list(dict.fromkeys([*(plan.warnings or []), verification["warning"]]))
-    if record and cfg["mode"] == "active" and plan.action in ("on", "off"):
-        host = cfg.get("kasa_device_host")
-        if host:
-            try:
-                result = await kasa_client.set_state(host, plan.action == "on")
-                reported = result.get("is_on") if isinstance(result, dict) else None
-                input_snapshot["actuation"] = {
-                    "host": host, "requested_on": plan.action == "on",
-                    "reported_is_on": reported, "at": time.time()}
-                # executed = the plug did not contradict the requested state
-                # after the command (previously: merely "no exception"; the
-                # read-back was discarded). A missing read-back stays
-                # "acknowledged". Physical charging is verified separately on
-                # the next tick (charge_verification).
-                executed = reported is None or bool(reported) == (plan.action == "on")
-                if not executed:
-                    log.warning("smart_charge: plug %s reported is_on=%s after %s command",
-                                host, reported, plan.action.upper())
-                    plan.warnings = list(dict.fromkeys([*(plan.warnings or []),
-                        f"Charging plug did not confirm {plan.action.upper()} (reported is_on={reported})."]))
-            except lg_thinq.InterlockBlocked as error:
-                plan.action = "off"
-                plan.reason = str(error)
-                plan.retained_charge_until_ts = None
-                plan.planned_hours = []
-                plan.planned_intervals = []
-                plan.window_start = plan.window_end = None
-                plan.plan_feasible = False
-                plan.warnings = [str(error)]
-                plan.scheduled_sunrise_soc_pct = plan.baseline_predicted_sunrise_soc_pct
-                plan.scheduled_min_soc_pct = None
-                plan.lg_protection = lg_thinq.planning_context(cfg, now_ts=time.time())
-                input_snapshot["lg_protection"] = plan.lg_protection
-                input_snapshot["planned_hours"] = []
-                input_snapshot["planned_intervals"] = []
-                input_snapshot["schedule_projection"] = {key: getattr(plan, key) for key in (
-                    "scheduled_sunrise_soc_pct", "scheduled_min_soc_pct", "plan_feasible", "warnings")}
-                state.smart_charge_wake.set()
-            except Exception as e:
-                log.warning("smart_charge Kasa toggle failed: %s", e)
     if record:
-        _full_charge_after_command(device_sn, full_decision, action=plan.action,
-                                   executed=executed, now=now)
+        # One grid-plug command at a time per device: the OFF a settings change
+        # sends as smart charge leaves active mode takes this lock too
+        # (_full_charge_left_active), so a command on the wire finishes first.
+        async with _smart_charge_plug_lock(device_sn):
+            _SMART_CHARGE_PLUG_TICK_AT[device_sn] = int(plan.decided_at or now)
+            # Smart charge may have left active mode while this tick worked out
+            # its plan (that change switched the plug as it needed): a command
+            # from here would undo it, so none is sent.
+            left_active = cfg["mode"] == "active" and smart_charge.get_config(device_sn)["mode"] != "active"
+            if left_active:
+                log.info("smart_charge %s: left active mode during this tick; no plug command sent", device_sn)
+                plan.reason = f"{plan.reason}; smart charge left automatic mode, so no plug command was sent"
+            elif cfg["mode"] == "active" and plan.action in ("on", "off"):
+                host = cfg.get("kasa_device_host")
+                if host:
+                    try:
+                        result = await kasa_client.set_state(host, plan.action == "on")
+                        reported = result.get("is_on") if isinstance(result, dict) else None
+                        input_snapshot["actuation"] = {
+                            "host": host, "requested_on": plan.action == "on",
+                            "reported_is_on": reported, "at": time.time()}
+                        # executed = the plug did not contradict the requested state
+                        # after the command (previously: merely "no exception"; the
+                        # read-back was discarded). A missing read-back stays
+                        # "acknowledged". Physical charging is verified separately on
+                        # the next tick (charge_verification).
+                        executed = reported is None or bool(reported) == (plan.action == "on")
+                        if not executed:
+                            log.warning("smart_charge: plug %s reported is_on=%s after %s command",
+                                        host, reported, plan.action.upper())
+                            plan.warnings = list(dict.fromkeys([*(plan.warnings or []),
+                                f"Charging plug did not confirm {plan.action.upper()} (reported is_on={reported})."]))
+                    except lg_thinq.InterlockBlocked as error:
+                        plan.action = "off"
+                        plan.reason = str(error)
+                        plan.retained_charge_until_ts = None
+                        plan.planned_hours = []
+                        plan.planned_intervals = []
+                        plan.window_start = plan.window_end = None
+                        plan.plan_feasible = False
+                        plan.warnings = [str(error)]
+                        plan.scheduled_sunrise_soc_pct = plan.baseline_predicted_sunrise_soc_pct
+                        plan.scheduled_min_soc_pct = None
+                        plan.lg_protection = lg_thinq.planning_context(cfg, now_ts=time.time())
+                        input_snapshot["lg_protection"] = plan.lg_protection
+                        input_snapshot["planned_hours"] = []
+                        input_snapshot["planned_intervals"] = []
+                        input_snapshot["schedule_projection"] = {key: getattr(plan, key) for key in (
+                            "scheduled_sunrise_soc_pct", "scheduled_min_soc_pct", "plan_feasible", "warnings")}
+                        state.smart_charge_wake.set()
+                    except Exception as e:
+                        log.warning("smart_charge Kasa toggle failed: %s", e)
+            if not left_active:
+                _full_charge_after_command(device_sn, full_decision, action=plan.action,
+                                           executed=executed, now=now)
 
     if generation != state.account_generation or not _portable_control_ready(device_sn):
         return None

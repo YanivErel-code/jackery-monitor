@@ -31,7 +31,8 @@ class AutomationTablesMixin:
                                      input_snapshot: dict | None = None) -> None:
         """Persist one tick's worth of smart-charge decision. Idempotent on
         (decided_at, device_sn) — safe if the periodic tick fires twice
-        in the same second."""
+        in the same second — except that an executed active ON/OFF is never
+        replaced by a row of another kind (that row takes the next second)."""
         if not device_sn or not plan:
             return
         snapshot_json = None
@@ -65,6 +66,21 @@ class AutomationTablesMixin:
             snapshot_json,
         )
         with self._conn() as c:
+            # An executed active ON/OFF is the record of what the grid plug
+            # was told (the hour's pause, the duration budget and the charge
+            # check read it): a later row of another kind in the same second
+            # (the tick a settings change wakes right after its OFF) goes to
+            # the next free second instead of replacing it.
+            decided_at = row[0]
+            while True:
+                held = c.execute(
+                    "SELECT mode, action, executed FROM smart_charge_decisions "
+                    "WHERE decided_at=? AND device_sn=?", (decided_at, device_sn)).fetchone()
+                if not (held and held[2] and held[0] == "active" and held[1] in ("on", "off")
+                        and (held[0], held[1], held[2]) != row[2:5]):
+                    break
+                decided_at += 1
+            row = (decided_at, *row[1:])
             c.execute(
                 """INSERT OR REPLACE INTO smart_charge_decisions
                        (decided_at, device_sn, mode, action, executed, reason,
