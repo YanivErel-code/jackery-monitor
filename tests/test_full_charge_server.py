@@ -1152,7 +1152,7 @@ def test_two_cold_history_scans_at_once_read_the_history_once(monitor):
 
 # ---------- the setting off, decision 4 ----------
 async def test_with_the_setting_off_the_pages_show_nothing_of_it_but_the_form_line(monitor, monkeypatch):
-    add_minutes(monitor, NOW - 40 * 86400, 2)
+    add_minutes(monitor, NOW - 3 * 3600, 2)                     # a full charge this afternoon
     monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": False},
                                     device_sn="MAIN")
     await monitor._smart_charge_evaluate(device_sn="MAIN")
@@ -1161,7 +1161,12 @@ async def test_with_the_setting_off_the_pages_show_nothing_of_it_but_the_form_li
     assert not [event for event in page["activity"] if event["kind"] in ("battery_full", "full_charge_failed")]
     assert monitor.api_solar_charge_status("MAIN")["full_charge"] is None
     form = monitor.api_smart_charge_get("MAIN")["full_charge"]
-    assert form["enabled"] is False and form["last_full_ts"] == NOW - 40 * 86400 + 60
+    assert form["enabled"] is False and form["last_full_ts"] == NOW - 3 * 3600 + 60
+    # The same afternoon with the setting on: listed.
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": True},
+                                    device_sn="MAIN")
+    page = monitor.api_v2_overview("MAIN")
+    assert [event["ts"] for event in page["activity"] if event["kind"] == "battery_full"] == [NOW - 3 * 3600]
 
 
 async def test_the_overview_passes_on_every_field_the_pages_read(monitor, monkeypatch):
