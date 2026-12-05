@@ -145,3 +145,30 @@ def test_a_full_charge_run_in_the_sun_is_not_a_charger_fault(solar_w, full_charg
     assert (charge_verify.warning_text(verdict, plug_is_on=True) is None) is (status != "not_charging")
     if status == "solar":
         assert verdict["waiting_on"] == "sun"
+
+
+@pytest.mark.parametrize(("soc_pct", "solar_w", "sun_covers_w", "status"), [
+    (55.0, 200, 811.0, "not_charging"),   # weak winter sun far from full: a dead charger is reported
+    (90.0, 300, 811.0, "not_charging"),   # 300 W cannot cover the ~800 W the battery takes at 90%
+    (60.0, 700, 811.0, "not_charging"),   # strong sun, but less than the grid would store
+    (94.9, 600, None, "not_charging"),    # no stored charging power known: only near the top
+    (95.0, 200, 811.0, "solar"),          # near the top the battery takes little
+    (60.0, 811, 811.0, "solar"),          # the panels give what the grid would store
+])
+def test_during_a_full_charge_only_sun_that_covers_the_battery_explains_no_ac_input(
+        soc_pct, solar_w, sun_covers_w, status):
+    rows = with_solar(minutes(ON, 180, 0), solar_w)
+    verdict = charge_verify.assess(on_since=ON, now=ON + 3 * 3600, buckets=rows, soc_pct=soc_pct,
+                                   full_charge_run=True, sun_covers_w=sun_covers_w)
+    assert verdict["status"] == status
+    assert (charge_verify.warning_text(verdict, plug_is_on=True) is None) is (status != "not_charging")
+
+
+def test_weak_light_past_its_allowance_is_not_the_sun_covering_a_full_charge():
+    # Near the top, 100 W of light for over 90 minutes: no longer "pending",
+    # and too weak to be the sun charging the battery.
+    count = charge_verify.WEAK_SOLAR_GRACE_S // 60 + 2
+    rows = with_solar(minutes(ON, count, 0), 100)
+    verdict = charge_verify.assess(on_since=ON, now=ON + count * 60, buckets=rows, soc_pct=96.5,
+                                   full_charge_run=True)
+    assert verdict["status"] == "not_charging"

@@ -606,6 +606,32 @@ def test_after_a_hold_the_bound_grows_by_what_the_hold_drained():
     assert fc.run_bound_s(decide(run=short, soc_pct=95.0)["run"]) == pytest.approx(fc.run_limit_s(19.0), abs=2)
 
 
+def test_a_hold_in_which_the_sun_charged_the_battery_does_not_shrink_the_bound():
+    # A three-hour hold in daylight: the sun took the battery from 80% to
+    # 90% meanwhile, so the run needs less than when the hold began. The
+    # bound stays where it was; it never shrinks.
+    run = {"started_ts": EVENING - 10 * 3600, "estimate_h": 19.0, "held_since": EVENING - 3 * 3600,
+           "held_s": 0.0, "held_need_h": round(fc.hours_needed(80.0, 30240, 811.0, 3.0), 3)}
+    resumed = decide(run=run, soc_pct=90.0)
+    assert resumed["action"] == "on"
+    assert fc.run_bound_s(resumed["run"]) == pytest.approx(fc.run_limit_s(19.0), abs=2)
+
+
+def test_a_second_hold_keeps_what_the_first_one_added_to_the_bound():
+    # A two-day manual hold drained the battery (70% -> 5%) and grew the
+    # bound; a laundry hold later drains nothing. The bound keeps the growth
+    # of the first hold.
+    run = {"started_ts": EVENING - 50 * 3600, "estimate_h": 19.0, "held_since": EVENING - 48 * 3600,
+           "held_s": 0.0, "held_need_h": round(fc.hours_needed(70.0, 30240, 811.0, 3.0), 3)}
+    first = decide(run=run, soc_pct=5.0)["run"]
+    grown = fc.run_bound_s(first)
+    assert grown > fc.run_limit_s(19.0) + 3600
+    held = decide(run=first, now=EVENING + 3600, soc_pct=20.0, hold=True)["run"]
+    again = decide(run=held, now=EVENING + 3600 + 2400, soc_pct=20.0)
+    assert again["action"] == "on" and again["run"]["held_since"] is None
+    assert fc.run_bound_s(again["run"]) == pytest.approx(grown, abs=2)
+
+
 def test_holds_that_keep_coming_do_not_keep_a_stuck_run_going():
     # One pack never gets past 98%: the battery stays at 98% whatever the
     # charge. A 40-minute laundry hold every 8 h of charging drains nothing

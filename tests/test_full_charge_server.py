@@ -1443,17 +1443,56 @@ def _charge_check_minutes(mod, start, count, *, ac_w, solar_w):
                       (ts, ac_w, ac_w / 60, solar_w, ac_w + solar_w, ts + 55))
 
 
-@pytest.mark.parametrize(("solar_w", "status"), [(600, "solar"), (0, "not_charging")])
+def _soc(monitor, pct):
+    monitor.state.last_status["battery_percent"] = pct
+    monitor.state.battery_packs_by_sn["MAIN"] = [{"deviceSn": f"PACK-{i}", "rb": pct} for i in range(5)]
+
+
+@pytest.mark.parametrize(("soc", "solar_w", "status"), [
+    (90, 600, "solar"),            # the panels give at least what the grid stores (450 W here)
+    (96, 300, "solar"),            # near the top the battery takes little
+    (90, 300, "not_charging"),     # weaker sun further from full: a dead charger is reported
+    (90, 0, "not_charging"),       # and at night
+])
 async def test_no_ac_input_during_a_full_charge_is_expected_only_while_the_sun_covers_it(
-        monitor, monkeypatch, solar_w, status):
+        monitor, monkeypatch, soc, solar_w, status):
     monkeypatch.setattr(monitor.kasa_client, "status", AsyncMock(return_value={"is_on": True}))
     await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert monitor._FULL_CHARGE_PLANNED["MAIN"]["stored_w"] == pytest.approx(450.0)
+    _soc(monitor, soc)
     _charge_check_minutes(monitor, NOW, 10, ac_w=0, solar_w=solar_w)
     advance(monitor, monkeypatch, NOW + 600)
     plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
     assert plan.full_charge["state"] == "charging" and plan.action == "on"
     assert plan.charge_verification["status"] == status
     assert any("0 W AC input" in w for w in plan.warnings) is (status == "not_charging")
+
+
+async def test_a_dead_charger_in_weak_sun_far_from_full_is_reported_all_day(monitor, monkeypatch):
+    # The run starts at 90% and the charger is dead (AC 0 W) with 300 W of
+    # sun, which cannot cover what the battery takes at 90%.
+    monkeypatch.setattr(monitor.kasa_client, "status", AsyncMock(return_value={"is_on": True}))
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    _charge_check_minutes(monitor, NOW, 181, ac_w=0, solar_w=300)
+    for minutes in (10, 60, 180):
+        advance(monitor, monkeypatch, NOW + minutes * 60)
+        plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+        assert plan.full_charge["state"] == "charging", minutes
+        assert plan.charge_verification["status"] == "not_charging", minutes
+        assert any("0 W AC input" in w for w in plan.warnings), minutes
+
+
+async def test_the_planners_own_charge_with_the_setting_on_and_not_due_is_checked_as_before(monitor, monkeypatch):
+    monkeypatch.setattr(monitor.kasa_client, "status", AsyncMock(return_value={"is_on": True}))
+    add_minutes(monitor, NOW - 3 * 3600, 2)                  # a full charge this afternoon: not due
+    monitor.planner_action = "on"
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "on" and plan.full_charge["due"] is False and plan.full_charge["state"] == "idle"
+    _soc(monitor, 96)
+    _charge_check_minutes(monitor, NOW, 10, ac_w=0, solar_w=600)
+    advance(monitor, monkeypatch, NOW + 600)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.charge_verification["status"] == "not_charging"
 
 
 async def test_a_full_charge_at_99_percent_and_more_taking_nothing_is_full_not_a_fault(monitor, monkeypatch):
@@ -1529,3 +1568,261 @@ async def test_the_car_tick_says_it_waits_for_grid_charging_to_switch_off(monito
     plan = await monitor._solar_charge_evaluate(record=False, device_sn="MAIN")
     assert plan.action in ("off", "skip")                         # "skip": the car plug is already off
     assert plan.reason.endswith("car charging held OFF until grid charging is confirmed off")
+
+
+# ---------- after the round-4 review ----------
+async def test_a_full_charge_whose_off_was_never_sent_is_reported_after_half_an_hour(monitor, monkeypatch):
+    # Full, and a page sees it; no planner tick sends the OFF (ticks that
+    # skip control: inputs unavailable, a weather error).
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    add_minutes(monitor, NOW + 3600, 3)
+    advance(monitor, monkeypatch, NOW + 3600 + 240)
+    status = monitor._full_charge_status("MAIN")
+    assert status["stopping"] is True and monitor._full_charge_car_hold("MAIN") is not None
+    assert state_file(monitor)["run"].get("off_pending_since") is None
+    advance(monitor, monkeypatch, NOW + 3600 + 1799)
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] is None
+    advance(monitor, monkeypatch, NOW + 3600 + 1800)
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] == NOW + 3600
+
+
+def test_a_give_up_whose_off_was_never_sent_is_reported_from_the_give_up(monitor, monkeypatch):
+    monitor.full_charge.update_state("MAIN", {"run": {
+        "started_ts": NOW - 30 * 3600, "estimate_h": 16.0, "failed_ts": NOW - 1800,
+        "failed_reason": "full charge stopped: could not reach 100% in 24 h of charging; trying again on Sep 29"}})
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] == NOW - 1800
+    advance(monitor, monkeypatch, NOW - 1)
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] is None
+
+
+async def test_a_handed_over_plug_the_planner_switches_on_again_is_no_fault(monitor, monkeypatch):
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    stop = NOW + monitor.full_charge.run_limit_s(plan.full_charge["estimate_h"]) + 1
+    monitor.planner_action = "on"
+    advance(monitor, monkeypatch, stop)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert monitor.full_charge.handed_over(state_file(monitor)["run"])
+    monitor.planner_action = "off"
+    monitor.toggle.return_value = {"is_on": True}                 # one OFF not confirmed
+    advance(monitor, monkeypatch, stop + 3600)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert state_file(monitor)["run"]["off_pending_since"] == stop + 3600
+    monitor.planner_action = "on"                                 # the planner charges again: confirmed ON
+    for minutes in range(5, 45, 5):
+        advance(monitor, monkeypatch, stop + 3600 + minutes * 60)
+        plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "on" and "off_pending_since" not in state_file(monitor)["run"]
+    alert = monitor._full_charge_for_alerts({"device_sn": "MAIN"})
+    assert alert["plug_stuck_ts"] is None
+    assert "full_charge_plug" not in monitor.alerts.conditions({"full_charge": alert}, monitor.alerts.default_config())
+    assert monitor._full_charge_car_hold("MAIN") is not None          # the plug is on: the car still waits
+    # The next OFF the plug does not confirm starts the count again.
+    monitor.planner_action = "off"
+    advance(monitor, monkeypatch, stop + 3600 + 45 * 60)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert state_file(monitor)["run"]["off_pending_since"] == stop + 3600 + 45 * 60
+
+
+def test_minute_scans_agree_with_a_cold_scan_when_main_dips_to_98_long_after_the_draw(monitor):
+    # Grid on throughout: an hour at 900 W (main 99, packs 98), 140 minutes
+    # at 120 W, main at 98 for 30 minutes, 120 W at 99 to minute 320, then
+    # 25 quiet minutes at 20 W with all at 99%.
+    start = NOW - 2 * 86400
+    _on_ticks(monitor, start - 300, start + 400 * 60)
+    add_minutes(monitor, start, 60, main=99, ac_w=900, packs=98, clear=False)
+    monitor._FULL_CHARGE_SCAN.clear()
+    monitor._full_charge_history("MAIN", start + 3600)
+    for minute in range(60, 345):
+        ts = start + minute * 60
+        main = 98 if 200 <= minute < 230 else 99
+        add_minutes(monitor, ts, 1, main=main, ac_w=120 if minute < 320 else 20,
+                    packs=99 if minute % 5 == 0 else None, clear=False)
+        monitor._full_charge_history("MAIN", ts + 61)
+    end = start + 345 * 60 + 61
+    by_minute = monitor._full_charge_history("MAIN", end + 61)["last_full_ts"]
+    monitor._FULL_CHARGE_SCAN.clear()
+    cold = monitor._full_charge_history("MAIN", end + 61)["last_full_ts"]
+    assert cold == start + 344 * 60 and by_minute == cold
+
+
+def _car_days(monitor, monkeypatch, isolated_data, days):
+    monkeypatch.setattr(monitor.solar_charge, "CONFIG_PATH", str(isolated_data / "solar_charge.json"))
+    monitor.solar_charge.set_config({**monitor.solar_charge.DEFAULT_CONFIG, "balance_max_window_days": days},
+                                    device_sn="MAIN")
+
+
+async def _handed_over(monitor, monkeypatch):
+    """A run given up while the planner wanted to charge: the planner has the plug."""
+    _clocked_planner(monitor, monkeypatch)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    stop = NOW + monitor.full_charge.run_limit_s(plan.full_charge["estimate_h"]) + 1
+    monitor.planner_action = "on"
+    advance(monitor, monkeypatch, stop)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert monitor.full_charge.handed_over(state_file(monitor)["run"])
+    return stop
+
+
+def test_the_car_hold_without_a_grid_run_lasts_balance_max_window_days(monitor, monkeypatch, isolated_data):
+    _car_days(monitor, monkeypatch, isolated_data, 3)
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "mode": "off"}, device_sn="MAIN")
+    assert monitor._full_charge_car_hold("MAIN") is not None
+    advance(monitor, monkeypatch, NOW + 3 * 86400 - 60)
+    assert monitor._full_charge_car_hold("MAIN") is not None
+    advance(monitor, monkeypatch, NOW + 3 * 86400)
+    assert monitor._full_charge_car_hold("MAIN") is None
+
+
+async def test_a_handed_over_run_left_on_by_test_mode_waits_balance_max_window_days(monitor, monkeypatch,
+                                                                                     isolated_data):
+    # The planner's charge, not the full charge's own: no OFF is sent, and
+    # the car waits while the plug was last switched on, at most the window.
+    _car_days(monitor, monkeypatch, isolated_data, 3)
+    stop = await _handed_over(monitor, monkeypatch)
+    advance(monitor, monkeypatch, stop + 60)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "test"})
+    assert {call.args for call in monitor.toggle.await_args_list} == {("test-plug", True)}
+    status = monitor._full_charge_status("MAIN")
+    assert status["plug_left_on"] is True and status["plug_off_unconfirmed"] is False
+    advance(monitor, monkeypatch, stop + 60 + 3 * 86400 - 60)
+    assert monitor._full_charge_car_hold("MAIN") is not None
+    advance(monitor, monkeypatch, stop + 60 + 3 * 86400)
+    assert monitor._full_charge_car_hold("MAIN") is None
+
+
+async def test_turning_the_setting_off_and_on_again_does_not_bring_back_a_plug_left_on(monitor, monkeypatch):
+    stop = await _handed_over(monitor, monkeypatch)
+    advance(monitor, monkeypatch, stop + 60)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "test"})
+    assert monitor._full_charge_status("MAIN")["plug_left_on"] is True
+    advance(monitor, monkeypatch, stop + 120)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": False})
+    advance(monitor, monkeypatch, stop + 180)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": True})
+    assert monitor._full_charge_status("MAIN")["plug_left_on"] is False
+    assert monitor._full_charge_car_hold("MAIN") is None
+
+
+async def _run_then_post(monitor, monkeypatch, **body):
+    """A full-charge run with its ON executed, then the settings saved five minutes later."""
+    _clocked_planner(monitor, monkeypatch)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert state_file(monitor)["run"] is not None
+    advance(monitor, monkeypatch, NOW + 300)
+    return await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), **body})
+
+
+@pytest.mark.parametrize("mode", ["test", "off"])
+async def test_leaving_active_mode_mid_run_switches_its_plug_off_once_and_frees_the_car(monitor, monkeypatch,
+                                                                                       mode):
+    await _run_then_post(monitor, monkeypatch, mode=mode)
+    assert [call.args for call in monitor.toggle.await_args_list] == [("test-plug", True), ("test-plug", False)]
+    row = monitor.state.energy.smart_charge_decision("MAIN", NOW + 300)
+    assert (row["mode"], row["action"], row["executed"]) == ("active", "off", True)
+    assert row["reason"] == monitor.full_charge.LEFT_ACTIVE_REASON
+    entry = state_file(monitor)
+    assert entry["run"] is None and entry["ended_ts"] == NOW + 300
+    assert entry["plug_off_unconfirmed_ts"] is None and entry["plug_left_on_ts"] is None
+    status = monitor._full_charge_status("MAIN")
+    assert status["plug_left_on"] is False and status["stopping"] is False
+    # Nothing else is switched while smart charge is out of active mode.
+    for minutes in (5, 60, 600):
+        advance(monitor, monkeypatch, NOW + 300 + minutes * 60)
+        await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert len(monitor.toggle.await_args_list) == 2
+    held = monitor._full_charge_car_hold("MAIN")
+    if mode == "test":
+        assert held is None                       # a dry run holds nothing (decision 5)
+    else:                                         # grid charging off: up to a week for the sun (decision 2)
+        assert held is not None and held["state"] == "waiting_for_sun" and held["plug_left_on"] is False
+
+
+async def test_back_in_active_mode_within_the_hour_no_charge_starts_before_it_is_up(monitor, monkeypatch):
+    await _run_then_post(monitor, monkeypatch, mode="test")
+    advance(monitor, monkeypatch, NOW + 900)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "active"})
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "off" and plan.full_charge["state"] == "scheduled"
+    assert plan.full_charge["starts_ts"] == NOW + 300 + 3600
+    assert monitor.planner_calls[-1]["charge_not_before_ts"] == NOW + 300 + 3600
+    advance(monitor, monkeypatch, NOW + 300 + 3600 + 1)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "on" and plan.full_charge["state"] == "charging"
+
+
+@pytest.mark.parametrize("plug", [{"is_on": True}, RuntimeError("plug unreachable")])
+async def test_an_off_the_plug_does_not_confirm_keeps_the_car_held_until_it_is_off(monitor, monkeypatch, plug):
+    _clocked_planner(monitor, monkeypatch)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    if isinstance(plug, Exception):
+        monitor.toggle.side_effect = plug
+    else:
+        monitor.toggle.return_value = plug
+    advance(monitor, monkeypatch, NOW + 300)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "test"})
+    assert monitor.toggle.await_args_list[-1].args == ("test-plug", False)
+    assert monitor.state.energy.smart_charge_decision("MAIN", NOW + 300)["executed"] is False
+    entry = state_file(monitor)
+    assert entry["run"] is None and entry["plug_off_unconfirmed_ts"] == NOW + 300
+    status = monitor._full_charge_status("MAIN")
+    assert status["plug_left_on"] is True and status["plug_off_unconfirmed"] is True and status["stopping"] is True
+    assert status["reason"] == monitor.full_charge.PLUG_STILL_ON_REASON
+    page = monitor.api_smart_charge_get("MAIN")["full_charge"]
+    assert page["plug_off_unconfirmed"] is True and "it is still on" in page["reason"]
+    assert monitor._full_charge_car_hold("MAIN") is not None
+    advance(monitor, monkeypatch, NOW + 300 + 1799)
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] is None
+    advance(monitor, monkeypatch, NOW + 300 + 1800)
+    alert = monitor._full_charge_for_alerts({"device_sn": "MAIN"})
+    assert alert["plug_stuck_ts"] == NOW + 300
+    assert "full_charge_plug" in monitor.alerts.conditions({"full_charge": alert}, monitor.alerts.default_config())
+    # No week's limit: as far as anything confirmed, the plug is still on.
+    advance(monitor, monkeypatch, NOW + 300 + 9 * 86400)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")              # test mode: switches nothing
+    assert monitor._full_charge_car_hold("MAIN") is not None
+    assert monitor._full_charge_for_alerts({"device_sn": "MAIN"})["plug_stuck_ts"] == NOW + 300
+    # An OFF that executes (smart charge active again) ends the wait.
+    monitor.state.energy.record_smart_charge_decision(
+        "MAIN", {"decided_at": NOW + 300 + 9 * 86400 + 60, "mode": "active", "action": "off"}, executed=True)
+    advance(monitor, monkeypatch, NOW + 300 + 9 * 86400 + 120)
+    assert monitor._full_charge_car_hold("MAIN") is None and state_file(monitor)["plug_off_unconfirmed_ts"] is None
+
+
+async def test_a_new_run_or_the_setting_off_ends_the_wait_for_an_unconfirmed_off(monitor, monkeypatch):
+    _clocked_planner(monitor, monkeypatch)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    monitor.toggle.return_value = {"is_on": True}
+    advance(monitor, monkeypatch, NOW + 300)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "test"})
+    assert state_file(monitor)["plug_off_unconfirmed_ts"] == NOW + 300
+    # The setting off and on again: the stamp does not come back.
+    advance(monitor, monkeypatch, NOW + 360)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": False})
+    advance(monitor, monkeypatch, NOW + 420)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": True})
+    assert state_file(monitor)["plug_off_unconfirmed_ts"] is None
+    assert monitor._full_charge_car_hold("MAIN") is None
+
+
+async def test_a_new_run_ends_the_wait_for_an_unconfirmed_off_and_holds_the_car_itself(monitor, monkeypatch):
+    _clocked_planner(monitor, monkeypatch)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    monitor.toggle.return_value = {"is_on": True}
+    advance(monitor, monkeypatch, NOW + 300)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "test"})
+    advance(monitor, monkeypatch, NOW + 600)
+    await _post(monitor, {**monitor.smart_charge.get_config("MAIN"), "mode": "active"})
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "on" and state_file(monitor)["run"] is not None
+    status = monitor._full_charge_status("MAIN")
+    assert status["plug_off_unconfirmed"] is False and status["state"] == "charging"
+    assert state_file(monitor)["plug_off_unconfirmed_ts"] is None
+
+
+async def test_turning_the_setting_off_in_active_mode_sends_no_off_of_its_own(monitor, monkeypatch):
+    # The planner carries on with the plug as one run (as before).
+    await _run_then_post(monitor, monkeypatch, full_charge_enabled=False)
+    assert [call.args for call in monitor.toggle.await_args_list] == [("test-plug", True)]
+    assert monitor.state.energy.smart_charge_decision("MAIN", NOW + 300) is None
+    entry = state_file(monitor)
+    assert entry["run"] is None and entry["ended_ts"] is None

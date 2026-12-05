@@ -179,6 +179,22 @@ test('a full charge cut short with the grid plug on: the line and the car page s
   assert.equal(line({ ...cut, state: 'could_not_finish', failed_ts: base.due_ts, due_ts: base.due_ts }, PST), line(cut, PST));
 });
 
+test('a full charge ended by leaving automatic mode whose plug did not switch off: the pages say it is still on', () => {
+  const hold = fn(rules, 'solarHoldText');
+  const stuck = { ...base, due: true, state: 'scheduled', dry_run: true, stopping: true, plug_left_on: true,
+    plug_off_unconfirmed: true,
+    reason: 'full charge ended as grid charging left automatic mode, but the grid plug did not switch off: it is still on, so car charging waits until it is off' };
+  assert.equal(line(stuck, PST),
+    'Full charge ended as grid charging left automatic mode, but the grid plug did not switch off: it is still on, so car charging waits until it is off.');
+  assert.equal(line({ ...stuck, reason: '' }, PST),
+    'Full charge ended, but the grid plug did not switch off: it is still on, so car charging waits until it is off.');
+  assert.equal(hold(stuck),
+    'Car charging is held off: the grid plug did not switch off when the full charge ended, so it is still on; the car waits until it is off.');
+  // No week's limit here, unlike a run cut short with the plug last on.
+  assert.doesNotMatch(hold(stuck), /week/);
+  assert.equal(hold({ ...stuck, enabled: false }), '');
+});
+
 test('the charge check line: the sun covering the battery during the charge to 100% is not a fault', () => {
   const check = fn(v2, 'verificationCheck');
   assert.deepEqual(Array.from(check({ status: 'solar', waiting_on: 'sun' })), ['ok', 'Plug is on, the sun is charging the battery',

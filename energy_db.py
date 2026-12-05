@@ -968,7 +968,7 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
             packs: list[tuple] = []
             commands: list[tuple] = []
             loaded_until = None
-            for start, end in stretches:
+            for index, (start, end) in enumerate(stretches):
                 # Each pack's last word before the stretch says which packs
                 # the device has, so a gap in pack data never makes the main
                 # unit alone "full". Rows up to the previous stretch's end
@@ -987,14 +987,19 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
                     (device_sn, start - pad, end + pad),
                 ).fetchall()]
                 # Executed ONs, and every OFF decision (executed or not, a
-                # laundry hold included) in and just before the stretch.
+                # laundry hold included) in and just before the stretch; for
+                # the last stretch up to until_ts, so whether grid charging
+                # is still on then is known (the charger's draw is carried
+                # to the next scan while it is: open_draw_ts) even when the
+                # main unit has dipped below 99% since.
+                last = until_ts if index == len(stretches) - 1 else end + 60
                 commands += [tuple(row) for row in c.execute(
                     """SELECT decided_at, action FROM smart_charge_decisions
                         WHERE device_sn = ? AND mode = 'active'
                           AND ((action = 'on' AND executed = 1) OR action = 'off')
                           AND decided_at >= ? AND decided_at <= ?
                         ORDER BY decided_at""",
-                    (device_sn, start - full_charge.GRID_ON_FRESH_S, end + 60),
+                    (device_sn, start - full_charge.GRID_ON_FRESH_S, last),
                 ).fetchall()]
         return {"minutes": minutes, "packs": packs,
                 "grid_on": full_charge.grid_on_spans(commands)}

@@ -595,7 +595,7 @@ def _base(info: dict[str, Any], failed_ts: float | None) -> dict[str, Any]:
         "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
         "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
         "stopping": False, "car_released": False, "paused": False, "dry_run": False,
-        "plug_left_on": False,
+        "plug_left_on": False, "plug_off_unconfirmed": False,
     }
 
 
@@ -607,6 +607,10 @@ DRY_RUN_NOTE = " (test mode: nothing is switched)"
 PACKS_MISSING_TITLE = "Full charge stopped: 100% could not be confirmed (pack readings missing)"
 NOT_FULL_TITLE = "Full charge stopped: could not reach 100%"
 HANDED_OVER_NOTE = "; grid charging carries on as planned"
+LEFT_ACTIVE_REASON = ("full charge ended: grid charging left automatic mode, so the full charge "
+                      "switched its grid plug off")
+PLUG_STILL_ON_REASON = ("full charge ended as grid charging left automatic mode, but the grid plug did "
+                        "not switch off: it is still on, so car charging waits until it is off")
 
 
 def _no_grid(out: dict[str, Any], now: float, car_hold_ends_ts: float | None,
@@ -842,7 +846,8 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
              planned: dict[str, Any] | None, grid_available: bool,
              car_hold_ends_ts: float | None = None, dry_run: bool = False,
              failed_reason: str | None = None,
-             plug_left_on_until: float | None = None) -> dict[str, Any]:
+             plug_left_on_until: float | None = None,
+             plug_off_unconfirmed: bool = False) -> dict[str, Any]:
     """The status without a forecast: for the car hold, the pages and alerts.
 
     `planned` is the latest `decide` result for this device (with
@@ -852,7 +857,12 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     was cut short (grid charging switched to test mode or off, or its plug
     removed) while the grid plug's last executed command was ON; until then
     (a week at most) the car waits as for a run stopping (`plug_left_on`),
-    test mode included, since the plug may still be charging."""
+    test mode included, since the plug may still be charging.
+    `plug_off_unconfirmed`: grid charging left automatic mode during the
+    full charge's own run, and the one OFF that ended it was not confirmed
+    (or had no plug to go to) while the last executed command is ON: the
+    car waits for as long as that is so (`plug_left_on` too), with no week's
+    limit; the "Grid plug did not switch off" alert tells the owner."""
     info = due_info(enabled=enabled, every_months=every_months, last_full_ts=last_full_ts,
                     failed_ts=failed_ts, now=now, tz=tz)
     out = _base(info, failed_ts)
@@ -902,7 +912,10 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
             out.update(car_released=True, reason=HOLD_CAR_RELEASED_REASON)
     else:
         out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
-    if enabled and plug_left_on_until is not None and now < plug_left_on_until:
+    if enabled and plug_off_unconfirmed:
+        out.update(stopping=True, plug_left_on=True, plug_off_unconfirmed=True, car_released=False,
+                   reason=PLUG_STILL_ON_REASON)
+    elif enabled and plug_left_on_until is not None and now < plug_left_on_until:
         out.update(stopping=True, plug_left_on=True, car_released=False, reason=(
             "full charge cut short with the grid plug on; car charging waits until automatic grid "
             f"charging switches the plug off, or until {_date(plug_left_on_until, tz)}"))
@@ -929,7 +942,7 @@ def holds_car(status: dict[str, Any] | None) -> bool:
 
 PUBLIC_KEYS = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state", "starts_ts",
                "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts", "car_released",
-               "stopping", "paused", "dry_run", "plug_left_on")
+               "stopping", "paused", "dry_run", "plug_left_on", "plug_off_unconfirmed")
 
 
 def public(status: dict[str, Any]) -> dict[str, Any]:
@@ -972,6 +985,7 @@ def _normal(entry: Any) -> dict[str, Any]:
         "due_since": _number(entry.get("due_since")),
         "sun_wait_ts": _number(entry.get("sun_wait_ts")),
         "plug_left_on_ts": _number(entry.get("plug_left_on_ts")),
+        "plug_off_unconfirmed_ts": _number(entry.get("plug_off_unconfirmed_ts")),
     }
 
 

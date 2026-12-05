@@ -116,6 +116,8 @@
     const sentence = (text) => { const t = String(text || '').trim(); return t ? t[0].toUpperCase() + t.slice(1) + (t.endsWith('.') ? '' : '.') : ''; };
     const last = fc.last_full_ts ? 'Last full charge: ' + date(fc.last_full_ts) + '.' : '';
     if (!fc.enabled) return last || 'No full charge in the recorded history: due as soon as this is on.';
+    // Ended as grid charging left automatic mode, and the plug did not confirm the OFF.
+    if (fc.plug_off_unconfirmed) return sentence(fc.reason) || 'Full charge ended, but the grid plug did not switch off: it is still on, so car charging waits until it is off.';
     // Cut short (test mode, grid charging off, plug removed) with the plug last switched on.
     if (fc.plug_left_on) return sentence(fc.reason) || 'Full charge cut short with the grid plug on: car charging waits until it is switched off.';
     if (fc.state === 'could_not_finish') {
@@ -156,6 +158,9 @@
 
   // The excess-solar status line names a full charge that holds the car off.
   function solarHoldText(fc) {
+    if (fc && fc.enabled && fc.plug_off_unconfirmed) {
+      return 'Car charging is held off: the grid plug did not switch off when the full charge ended, so it is still on; the car waits until it is off.';
+    }
     if (fc && fc.enabled && fc.plug_left_on) {
       return 'Car charging is held off: a full charge was cut short with the grid plug on, so the car waits until grid charging switches it off (at most a week).';
     }

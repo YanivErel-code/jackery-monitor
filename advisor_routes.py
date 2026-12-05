@@ -383,6 +383,28 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-05T08:30:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 4. Switching smart charge from "
+                "active to test mode or off in the middle of the full charge's "
+                "own run ends the run and sends its grid plug one OFF, "
+                "recorded as an active-mode decision ('full charge ended: grid "
+                "charging left automatic mode, ...'); the car is free once it "
+                "is confirmed. Not confirmed (or no plug answered): the car "
+                "stays held while the last executed grid command is ON, with "
+                "no week's limit, the reason says the grid plug is still on, "
+                "and 'Grid plug did not switch off' fires 30 minutes later. A "
+                "run handed over to the planner keeps the week's wait. The "
+                "charge check's 'solar' status during a run now needs system "
+                "SOC >= 95% or panels at least the stored charging power; "
+                "weaker sun further from full is 'not_charging'. An ended run "
+                "whose OFF was never sent alerts from its give-up or full "
+                "moment; an ON confirmed after a hand-over clears "
+                "off_pending_since."
+            ),
+        },
+        {
             "ts_iso": "2026-12-05T07:30:00+00:00",
             "subsystem": "smart_charge/solar_charge",
             "summary": (
