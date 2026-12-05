@@ -889,3 +889,33 @@ def test_set_config_first_write_still_gets_defaults(tmp_path, monkeypatch):
     assert got["mode"] == "test"
     assert got["balance_spread_trigger_pp"] == \
         solar_charge.DEFAULT_CONFIG["balance_spread_trigger_pp"]
+
+
+# ---------- Periodic full charge holds the car (full_charge.py) ----------
+def _full_charge_eval(**kwargs):
+    return solar_charge.compute_plan(
+        config=_cfg(balance_every_days=0, balance_spread_trigger_pp=0), current_soc_pct=95,
+        solar_w=3000, load_w=400, telemetry_age_s=5, target_sunrise_soc_pct=20,
+        predicted_sunrise_soc_with_diversion=90, predicted_sunrise_soc_baseline=95,
+        now_ts=1_700_000_000.0, **kwargs)
+
+
+def test_full_charge_due_holds_the_car_and_names_itself():
+    plan = _full_charge_eval(balance_due=True, full_charge_due=True,
+                             full_charge_reason="full charge due: waiting for the sun on Saturday")
+    assert plan.action == "off"
+    assert plan.reason.startswith("full charge due: waiting for the sun on Saturday — car charging held OFF")
+    assert _full_charge_eval().action == "on"          # the same moment without it
+
+
+def test_full_charge_is_named_even_while_the_grid_charges():
+    plan = _full_charge_eval(ac_input_w=900, balance_due=True, full_charge_due=True,
+                             full_charge_reason="full charge: charging to 100% to balance the packs")
+    assert plan.action == "off" and plan.reason.startswith("full charge: charging to 100%")
+    plain = _full_charge_eval(ac_input_w=900)
+    assert plain.action == "off" and plain.reason.startswith("grid charging active")
+
+
+def test_full_charge_hold_without_a_reason_still_says_full_charge():
+    plan = _full_charge_eval(balance_due=True, full_charge_due=True)
+    assert plan.reason.startswith("full charge to 100% due — car charging held OFF")

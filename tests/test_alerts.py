@@ -503,3 +503,63 @@ def test_forecast_drift_alerts_quietly_once_per_episode():
     assert (found.title, found.priority, found.page, found.key) == (
         "Forecast running too high", "low", "history", "")
     assert "forecast_drift" not in alerts.conditions({"forecast_health": {"status": "ok"}}, config)
+
+
+# ---- periodic full charge ----
+
+def test_full_charge_done_is_a_quiet_alert_once_per_full_charge(config):
+    full = {"enabled": True, "state": "idle", "done_ts": 1_800_000_000}
+    found = alerts.conditions(_facts(full_charge=full), config)
+    assert list(found) == ["full_charge_done"]
+    assert found["full_charge_done"].priority == "low" and found["full_charge_done"].key == "1800000000"
+    assert found["full_charge_done"].title == "Full charge done"
+    memory = {}
+    assert [a.rule for a in alerts.step(memory, found, 0)] == ["full_charge_done"]
+    assert alerts.step(memory, alerts.conditions(_facts(full_charge=full), config), 60) == []
+    later = {**full, "done_ts": 1_808_000_000}
+    assert [a.rule for a in alerts.step(memory, alerts.conditions(_facts(full_charge=later), config), 120)] == [
+        "full_charge_done"]
+    assert alerts.conditions(_facts(full_charge={**full, "done_ts": None}), config) == {}
+
+
+def test_full_charge_that_could_not_reach_100_is_a_default_alert(config):
+    full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1_800_000_000,
+            "reason": "full charge stopped: could not reach 100% in 14 h; trying again on Dec 11"}
+    found = alerts.conditions(_facts(full_charge=full), config)
+    alert = found["full_charge_failed"]
+    assert alert.title == "Full charge could not reach 100%" and alert.priority == "default"
+    assert alert.message == "Full charge stopped: could not reach 100% in 14 h; trying again on Dec 11."
+    assert alert.key == "1800000000"
+    assert alerts.conditions(_facts(full_charge={**full, "enabled": False}), config) == {}
+    assert alerts.conditions(_facts(full_charge={**full, "state": "charging"}), config) == {}
+
+
+def test_full_charge_alerts_can_be_switched_off_like_the_others(config):
+    full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1, "reason": "x", "done_ts": 5}
+    config["rules"]["full_charge_done"]["enabled"] = False
+    config["rules"]["full_charge_failed"]["enabled"] = False
+    assert alerts.conditions(_facts(full_charge=full), config) == {}
+    saved = alerts.set_config({"rules": {"full_charge_failed": {"enabled": False}}})
+    assert saved["rules"]["full_charge_failed"] == {"enabled": False}
+    assert alerts.RULES["full_charge_done"][0] == "Full charge done"
+
+
+def test_a_grid_plug_that_does_not_confirm_off_after_a_full_charge_is_an_alert(config):
+    full = {"enabled": True, "state": "idle", "plug_stuck_ts": 1_800_000_000}
+    alert = alerts.conditions(_facts(full_charge=full), config)["full_charge_plug"]
+    assert (alert.title, alert.priority, alert.page, alert.key) == (
+        "Grid plug did not switch off", "default", "charging", "1800000000")
+    assert alert.message == ("The full charge has ended, but the grid charging plug has not confirmed it is off. "
+                             "Car charging stays off until it does.")
+    assert "full_charge_plug" not in alerts.conditions(_facts(full_charge={**full, "plug_stuck_ts": None}), config)
+    config["rules"]["full_charge_plug"]["enabled"] = False
+    assert alerts.conditions(_facts(full_charge=full), config) == {}
+
+
+def test_a_full_charge_stopped_because_the_packs_went_quiet_is_titled_so(config):
+    for reason in ("full charge stopped: the battery stopped taking charge, but the packs have not reported "
+                   "since 1 PM, so 100% could not be confirmed; trying again on Dec 11",
+                   "full charge could not confirm 100% (pack readings missing); trying again on Dec 11"):
+        full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1_800_000_000, "reason": reason}
+        alert = alerts.conditions(_facts(full_charge=full), config)["full_charge_failed"]
+        assert alert.title == "Full charge stopped: 100% could not be confirmed (pack readings missing)"

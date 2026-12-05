@@ -931,6 +931,79 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
             ).fetchone()
         return int(r[0]) if r and r[0] is not None else None
 
+    def full_charge_evidence(self, device_sn: str, since_ts: float,
+                             until_ts: float) -> dict[str, list]:
+        """What full_charge.full_moments needs to find full charges in
+        [since_ts, until_ts]: the minutes in which the main unit read 99% or
+        more with all the unit took in (grid and sun: while the sun fills the
+        battery the grid input falls, but the BMS has not finished), the pack
+        readings around them plus each pack's last reading in the week
+        before, and the spans in which grid charging was on. Only the
+        stretches around those minutes are read, so a year of history stays
+        cheap; callers scan only new rows after the first time."""
+        import full_charge
+
+        pad = 3600
+        with self._conn() as c:
+            minutes = [tuple(row) for row in c.execute(
+                """SELECT bucket, last_battery_pct,
+                          CASE WHEN last_input_w IS NULL AND last_ac_input_w IS NULL THEN NULL
+                               ELSE MAX(COALESCE(last_input_w, 0),
+                                        COALESCE(last_ac_input_w, 0) + COALESCE(last_solar_w, 0))
+                          END
+                     FROM samples
+                    WHERE device_sn = ? AND bucket >= ? AND bucket <= ?
+                      AND last_battery_pct >= 99
+                    ORDER BY bucket""",
+                (device_sn, int(since_ts), int(until_ts)),
+            ).fetchall()]
+            if not minutes:
+                return {"minutes": [], "packs": [], "grid_on": []}
+            stretches: list[list[int]] = []
+            for bucket, *_rest in minutes:
+                if stretches and bucket - stretches[-1][1] <= 2 * pad:
+                    stretches[-1][1] = bucket
+                else:
+                    stretches.append([bucket, bucket])
+            packs: list[tuple] = []
+            commands: list[tuple] = []
+            loaded_until = None
+            for index, (start, end) in enumerate(stretches):
+                # Each pack's last word before the stretch says which packs
+                # the device has, so a gap in pack data never makes the main
+                # unit alone "full". Rows up to the previous stretch's end
+                # are loaded already.
+                since = start - pad - full_charge.PACK_MEMORY_S
+                packs += [tuple(row) for row in c.execute(
+                    """SELECT MAX(ts), pack_sn, soc_pct FROM battery_packs
+                        WHERE parent_sn = ? AND ts > ? AND ts < ?
+                        GROUP BY pack_sn""",
+                    (device_sn, since if loaded_until is None else max(since, loaded_until), start - pad),
+                ).fetchall()]
+                loaded_until = end + pad
+                packs += [tuple(row) for row in c.execute(
+                    """SELECT ts, pack_sn, soc_pct FROM battery_packs
+                        WHERE parent_sn = ? AND ts >= ? AND ts <= ?""",
+                    (device_sn, start - pad, end + pad),
+                ).fetchall()]
+                # Executed ONs, and every OFF decision (executed or not, a
+                # laundry hold included) in and just before the stretch; for
+                # the last stretch up to until_ts, so whether grid charging
+                # is still on then is known (the charger's draw is carried
+                # to the next scan while it is: open_draw_ts) even when the
+                # main unit has dipped below 99% since.
+                last = until_ts if index == len(stretches) - 1 else end + 60
+                commands += [tuple(row) for row in c.execute(
+                    """SELECT decided_at, action FROM smart_charge_decisions
+                        WHERE device_sn = ? AND mode = 'active'
+                          AND ((action = 'on' AND executed = 1) OR action = 'off')
+                          AND decided_at >= ? AND decided_at <= ?
+                        ORDER BY decided_at""",
+                    (device_sn, start - full_charge.GRID_ON_FRESH_S, last),
+                ).fetchall()]
+        return {"minutes": minutes, "packs": packs,
+                "grid_on": full_charge.grid_on_spans(commands)}
+
     # ---------- last-good weather forecast (future hours) ----------
     def replace_weather_forecast(self, rows: list[dict], fetched_at: int) -> int:
         """Store the latest forecast (future hourly GHI + cloud), replacing

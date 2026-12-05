@@ -383,6 +383,118 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-05T08:30:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 4. Switching smart charge from "
+                "active to test mode or off in the middle of the full charge's "
+                "own run ends the run and sends its grid plug one OFF, "
+                "recorded as an active-mode decision ('full charge ended: grid "
+                "charging left automatic mode, ...'); the car is free once it "
+                "is confirmed. Not confirmed (or no plug answered): the car "
+                "stays held while the last executed grid command is ON, with "
+                "no week's limit, the reason says the grid plug is still on, "
+                "and 'Grid plug did not switch off' fires 30 minutes later. A "
+                "run handed over to the planner keeps the week's wait. The "
+                "charge check's 'solar' status during a run now needs system "
+                "SOC >= 95% or panels at least the stored charging power; "
+                "weaker sun further from full is 'not_charging'. An ended run "
+                "whose OFF was never sent alerts from its give-up or full "
+                "moment; an ON confirmed after a hand-over clears "
+                "off_pending_since."
+            ),
+        },
+        {
+            "ts_iso": "2026-12-05T07:30:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 3. After a laundry or manual hold "
+                "the safety bound now grows only by 1.5x the hours the hold "
+                "drained (run held_need_h at the hold's start against the need "
+                "at its end); holds that drain nothing add nothing, so a run "
+                "that cannot reach 100% still gives up. An ended run whose OFF "
+                "the plug does not confirm (hand-overs included) stamps "
+                "off_pending_since; 'Grid plug did not switch off' counts 30 "
+                "minutes from it. Switching smart charge to test mode or off, "
+                "or removing its plug, in the middle of a run keeps the car "
+                "held while the last executed grid command is ON, at most "
+                "balance_max_window_days (reasons 'full charge cut short with "
+                "the grid plug on'); test mode still switches nothing. The "
+                "history scan carries the charger's last 200 W draw across "
+                "scans, so a slow top-off is found as a full scan finds it. "
+                "Stops because the pack readings went missing are titled "
+                "'100% could not be confirmed (pack readings missing)'. "
+                "During a full charge's run, AC input at 0 W while the panels "
+                "give over 150 W is charge_verification status 'solar' "
+                "(expected: the sun covers what the battery takes), not "
+                "'not_charging'."
+            ),
+        },
+        {
+            "ts_iso": "2026-12-05T06:00:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 2. With full_charge_enabled ON it "
+                "REPLACES the excess-solar controller's own balance rule "
+                "(balance_every_days, balance_spread_trigger_pp and its stall "
+                "window hold nothing; car-diversion reasons starting 'pack-"
+                "balance window' only appear with it OFF). Test mode is a dry "
+                "run: reasons say 'would charge to 100% from ...', no run, no "
+                "plug, no car hold. A run that reaches its safety bound while "
+                "the planner wants to charge keeps the plug on as one run "
+                "('...; grid charging carries on as planned'); otherwise it "
+                "switches off, re-sending the OFF until confirmed, and the car "
+                "waits for that OFF. After any full-charge OFF the planner "
+                "starts no charge for an hour (charge_not_before_ts). After a "
+                "laundry or manual hold the bound is re-based on what is left "
+                "to charge. A run whose pack readings stopped ends once the "
+                "battery takes under 50 W for 20 minutes ('the packs have not "
+                "reported since ..., so 100% could not be confirmed'). The "
+                "20-minute BMS-finished rule now also needs 200 W or more "
+                "earlier in the same grid-on span. A manual hold left on "
+                "releases the car after balance_max_window_days of the due "
+                "period."
+            ),
+        },
+        {
+            "ts_iso": "2026-12-04T22:00:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE (full_charge.py), off by default: "
+                "smart-charge config full_charge_enabled and "
+                "full_charge_every_months (1-12, default 3). The battery "
+                "counts as full when the main unit AND every pack read 100% "
+                "(each pack seen in the day before needs a reading within "
+                "10 minutes; main alone is never full on a unit that had "
+                "packs that week), or when, with the smart-charge plug "
+                "commanded on, main and every pack stay at 99% or more while "
+                "the unit takes under 50 W in all (grid and sun) for 20 "
+                "minutes. Due at the last full + N calendar months in the "
+                "device's time zone. While due: excess-solar diversion is "
+                "held OFF through the balance window, with reasons starting "
+                "'full charge' (at most balance_max_window_days of each due "
+                "period when no grid run can happen: smart charge off, test "
+                "mode or no plug); if the no-grid forecast reaches 100% within "
+                "36 h and stays there for the top-off allowance the plan "
+                "waits for the sun once, otherwise ONE grid run, started so "
+                "that (with the drain while it waits) it ends at the next "
+                "sunrise, or at once, charges until full, outside "
+                "max_on_duration_minutes (the budget then counts from that "
+                "run's end). Decision reasons start 'full charge:' while it "
+                "has the plug and 'full charge done' when it switches off at "
+                "full; the car stays held until that OFF is confirmed. A "
+                "laundry or manual hold pauses it and its time does not "
+                "count toward the safety bound: 36 h, or 1.5x the estimate "
+                "but at least 8 h beyond it, of charging without full stops "
+                "it ('could not reach 100%'), retried 7 days later. A learned "
+                "charge ceiling under 100% sends it to the grid. Decision "
+                "snapshots carry a full_charge block. Long ON runs and grid "
+                "charging at peak rates during a full charge are this "
+                "feature, not a planner fault; car-diversion OFF decisions "
+                "naming 'full charge' are deliberate."
+            ),
+        },
+        {
             "ts_iso": "2026-12-02T06:20:00+00:00",
             "subsystem": "smart_charge",
             "summary": (

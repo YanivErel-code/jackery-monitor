@@ -331,6 +331,33 @@
     drawCharts();
   }
 
+  // The charge check line: [tone, title, detail]. Pure
+  // (tests/dashboard_full_charge.test.js).
+  function verificationCheck(ver) {
+    const v = ver && ver.status;
+    if (v === 'not_charging') return ['alert', 'Plug is on but the battery is not charging', 'Check the charger cable and the garage plug.'];
+    if (v === 'charging') return ['ok', 'Charging confirmed', 'The battery is taking power while the plug is on.'];
+    if (v === 'pending' && ver.waiting_on === 'weak_sunlight') return ['warn', 'Plug is on, waiting for the battery to start', 'In weak morning or evening light the battery can take a while to accept power. Nothing needs fixing.'];
+    // During the charge to 100% the battery takes the sun first: 0 W from the grid is expected.
+    if (v === 'solar') return ['ok', 'Plug is on, the sun is charging the battery', 'During the charge to 100% the battery takes the sun first, so the grid input reads 0 W for now. Nothing needs fixing.'];
+    return ['ok', 'Charge check is ready', 'Each charge is confirmed by watching the battery take power.'];
+  }
+
+  // The "Next charge" card when it is the periodic full charge to 100%:
+  // { title, note } or null. Pure (tests/dashboard_full_charge.test.js).
+  function fullChargeNext(p, clock) {
+    const fc = p.full_charge, next = p.blocks[0];
+    if (!fc) return null;
+    const note = 'One long charge to 100% so the packs balance; it stops when the battery is full.';
+    if (fc.state === 'charging' && p.charging_now) {
+      return { title: 'Charging to 100% now' + (p.charging_until_ts ? ', until about ' + clock(p.charging_until_ts) : ''), note };
+    }
+    if (fc.state === 'scheduled' && fc.starts_ts && next && next.start >= fc.starts_ts - 90) {
+      return { title: 'Charging to 100% from ' + clock(fc.starts_ts), note };
+    }
+    return null;
+  }
+
   function renderCharging(o) {
     const p = o.plan, next = p.blocks[0];
     $('charging-sub').textContent = o.mode === 'active'
@@ -342,6 +369,11 @@
     $('next-detail').textContent = p.minutes
       ? (p.minutes / 60).toFixed(1) + ' hours planned' + more + '. About ' + p.est_kwh + ' kWh, about ' + usd(p.est_cost) + '.'
       : '';
+    const full = fullChargeNext(p, clock);
+    if (full) {
+      $('next-title').textContent = full.title;
+      $('next-detail').textContent = full.note + ($('next-detail').textContent ? ' ' + $('next-detail').textContent : '');
+    }
     $('stat-now').textContent = pct(o.battery.soc_pct);
     // The card reads as before and after: how low the battery would get
     // without this charge, and where the charge leaves it at sunrise.
@@ -356,11 +388,7 @@
       : 'Charging is held while ' + l.names + ' runs.']);
     else if (l.monitoring_degraded) checks.push(['warn', 'Laundry status is uncertain', 'The washer or dryer is not reporting reliably.']);
     else checks.push(['ok', 'Laundry is clear', 'Charging is held whenever the washer or dryer runs.']);
-    const v = o.verification.status;
-    if (v === 'not_charging') checks.push(['alert', 'Plug is on but the battery is not charging', 'Check the charger cable and the garage plug.']);
-    else if (v === 'charging') checks.push(['ok', 'Charging confirmed', 'The battery is taking power while the plug is on.']);
-    else if (v === 'pending' && o.verification.waiting_on === 'weak_sunlight') checks.push(['warn', 'Plug is on, waiting for the battery to start', 'In weak morning or evening light the battery can take a while to accept power. Nothing needs fixing.']);
-    else checks.push(['ok', 'Charge check is ready', 'Each charge is confirmed by watching the battery take power.']);
+    checks.push(verificationCheck(o.verification));
     const reserve = num(o.battery.reserve_pct), low = num(p.min_soc_pct);
     // Same test as the headline: the reserve is only at risk when the
     // projected low falls below it. A plan that merely misses the sunrise

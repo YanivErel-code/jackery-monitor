@@ -19,6 +19,17 @@ of the nine slow or failed ones began with 2-30 W of solar (delays of 17, 26,
 34 and 71 minutes). Nothing is broken in that state, so the verdict stays
 "pending" while the panels are in that band, for up to WEAK_SOLAR_GRACE_S.
 
+A periodic full charge (full_charge.py) holds the plug on through the day
+on purpose, one long run to 100%. The Jackery charges from the sun first, so
+once the panels give what the battery takes the AC input reads 0 W with
+nothing wrong: near the top, where the battery takes little (its slow last
+percent, packs at 92-98% in daylight with the system at 97% or more, seen in
+the closed loop), or when the panels give at least what the grid would store
+(``sun_covers_w``, the learned charging power). During such a run, in either
+case, the verdict is "solar" instead of "not_charging". Weaker sun further
+from full cannot cover the battery, so a dead charger is still reported there,
+as at night. A battery at 99% or more is "full" already.
+
 Pure functions only; callers fetch rows and decide what to do with the
 verdict.
 """
@@ -35,6 +46,7 @@ FULL_SOC_PCT = 99.0      # a full battery legitimately stops drawing AC
 WEAK_SOLAR_MIN_W = 1     # panels awake ...
 WEAK_SOLAR_MAX_W = 150   # ... but not yet producing in earnest
 WEAK_SOLAR_GRACE_S = 90 * 60
+SUN_COVERS_FROM_PCT = 95.0   # system SOC from which the battery takes little enough for the sun
 
 
 def commanded_on_since(decisions: Iterable[Mapping]) -> float | None:
@@ -70,7 +82,8 @@ def _bucket_ac_w(row: Mapping) -> float:
 def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
            soc_pct: float | None = None, grace_s: float = GRACE_S,
            recent_window_s: float = RECENT_WINDOW_S, min_ac_w: float = MIN_AC_W,
-           max_telemetry_age_s: float = MAX_TELEMETRY_AGE_S) -> dict:
+           max_telemetry_age_s: float = MAX_TELEMETRY_AGE_S,
+           full_charge_run: bool = False, sun_covers_w: float | None = None) -> dict:
     """Classify whether commanded charging is physically happening.
 
     ``buckets`` are samples rows for the device covering at least
@@ -83,6 +96,13 @@ def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
                              in weak light (``waiting_on`` = "weak_sunlight")
       charging               AC input >= min_ac_w within the recent window
       full                   no AC input but SOC is at/above FULL_SOC_PCT
+      solar                  no AC input during a full charge's run
+                             (``full_charge_run``) while the panels give more
+                             than WEAK_SOLAR_MAX_W and cover what the battery
+                             takes: system SOC at SUN_COVERS_FROM_PCT or more,
+                             or the panels at ``sun_covers_w`` or more (the
+                             learned stored charging power) (``waiting_on`` =
+                             "sun")
       telemetry_unavailable  cannot judge: no fresh device telemetry
       not_charging           ON past grace, fresh telemetry, AC input ~0 W
     """
@@ -123,6 +143,11 @@ def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
                         if float(row["bucket"]) + 60 > window_start), default=0.0)
     if WEAK_SOLAR_MIN_W <= recent_solar <= WEAK_SOLAR_MAX_W and on_for < WEAK_SOLAR_GRACE_S:
         result.update(status="pending", waiting_on="weak_sunlight")
+        return result
+    near_top = soc_pct is not None and soc_pct >= SUN_COVERS_FROM_PCT
+    strong_sun = sun_covers_w is not None and sun_covers_w > 0 and recent_solar >= sun_covers_w
+    if full_charge_run and recent_solar > WEAK_SOLAR_MAX_W and (near_top or strong_sun):
+        result.update(status="solar", waiting_on="sun")
         return result
     reference = last_ac_ts + 60 if last_ac_ts is not None else on_since
     result["minutes_without_ac"] = round(max(0.0, now - reference) / 60, 1)

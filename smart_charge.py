@@ -88,6 +88,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "lg_interlock_enabled": False,
     "lg_device_ids": [],
     "lg_manual_hold": False,
+    # Periodic full charge so the packs balance (full_charge.py).
+    "full_charge_enabled": False,
+    "full_charge_every_months": 3,
 }
 
 # Decisions are persisted to energy_db.smart_charge_decisions by the server,
@@ -145,6 +148,10 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
             and math.isfinite(limit) and 50 <= limit <= 20000):
         out["ac_supply_limit_w"] = float(limit)
     out["lg_interlock_enabled"] = cfg.get("lg_interlock_enabled") is True
+    out["full_charge_enabled"] = cfg.get("full_charge_enabled") is True
+    months = cfg.get("full_charge_every_months")
+    if valid_full_charge_months(months):
+        out["full_charge_every_months"] = int(months)
     out["lg_manual_hold"] = cfg.get("lg_manual_hold") is True
     selected = cfg.get("lg_device_ids")
     if isinstance(selected, list) and len(selected) <= 32:
@@ -152,6 +159,12 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
             value for value in selected if isinstance(value, str)
             and 1 <= len(value) <= 256 and all(character.isalnum() or character in "_-" for character in value)))
     return out
+
+
+def valid_full_charge_months(value: Any) -> bool:
+    """A whole number of months from 1 to 12 (3.0 counts as 3)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value == int(value) and 1 <= value <= 12)
 
 
 def _load_raw() -> dict[str, Any]:
@@ -217,7 +230,8 @@ def set_config(cfg: dict[str, Any], device_sn: str | None = None) -> dict[str, A
                     if _is_per_device_shape(existing) else existing)
         effective = dict(cfg) if isinstance(cfg, dict) else {}
         for key in ("lg_interlock_enabled", "lg_device_ids", "lg_manual_hold", "reserve_soc_pct",
-                    "ac_input_excludes_load", "ac_supply_limit_w"):
+                    "ac_input_excludes_load", "ac_supply_limit_w",
+                    "full_charge_enabled", "full_charge_every_months"):
             if key not in effective and key in previous:
                 effective[key] = previous[key]
         validated = _validate_config(effective)
@@ -317,6 +331,8 @@ class Plan:
     energy_reconciliation: EnergyReconciliation | None = None
     # Closed-loop check of the previous ON command (charge_verify.assess).
     charge_verification: dict[str, Any] | None = None
+    # Periodic full charge status (full_charge.public); set by the server.
+    full_charge: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

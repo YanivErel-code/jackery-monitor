@@ -64,6 +64,24 @@ def test_retention_removes_old_inputs_but_preserves_decisions(db):
     assert len(db.list_smart_charge_decisions("A")) == 2
 
 
+def test_an_executed_command_is_never_replaced_by_another_kind_of_row(db):
+    off = {"decided_at": NOW, "mode": "active", "action": "off", "reason": "full charge ended"}
+    db.record_smart_charge_decision("A", off, True)
+    db.record_smart_charge_decision("A", plan(), False)           # a test-mode tick in the same second
+    kept = db.smart_charge_decision("A", NOW)
+    assert (kept["mode"], kept["action"], kept["executed"], kept["reason"]) == (
+        "active", "off", True, "full charge ended")
+    assert db.smart_charge_decision("A", NOW + 1)["mode"] == "test"
+    # The same kind again still replaces it (a tick that fires twice in a second).
+    db.record_smart_charge_decision("A", {**off, "reason": "again"}, True)
+    assert db.smart_charge_decision("A", NOW)["reason"] == "again"
+    assert len(db.list_smart_charge_decisions("A")) == 2
+    # A row that is not an executed command is replaced as before.
+    db.record_smart_charge_decision("B", plan(), False)
+    db.record_smart_charge_decision("B", {**off, "action": "on"}, True)
+    assert [(row["mode"], row["action"]) for row in db.list_smart_charge_decisions("B")] == [("active", "on")]
+
+
 @pytest.mark.parametrize("snapshot", [{"bad": float("nan")}, {"oversize": "x" * (129 * 1024)}])
 def test_invalid_snapshot_does_not_erase_action_audit(db, snapshot):
     db.record_smart_charge_decision("A", plan(), True, input_snapshot=snapshot)

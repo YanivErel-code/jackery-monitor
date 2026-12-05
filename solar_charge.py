@@ -566,6 +566,9 @@ def compute_plan(
     days_since_full: float | None = None,
     pack_spread_pp: float | None = None,
     balance_stalled_days: float | None = None,
+    full_charge_due: bool = False,
+    full_charge_reason: str | None = None,
+    full_charge_stopping: bool = False,
     now_ts: float | None = None,
 ) -> Plan:
     """Pure decision function. All inputs explicit; no globals read.
@@ -621,6 +624,12 @@ def compute_plan(
             =False in that state — diversion is no longer blocked — and
             this stamps the diagnosis onto every decision reason so the
             give-up is visible in the log instead of silent.
+        full_charge_due: the balance window is open because a periodic full
+            charge to 100% (full_charge.py) is due or running. The caller
+            passes balance_due=True with it; the reason then names the full
+            charge (`full_charge_reason` says what it is waiting for).
+        full_charge_stopping: that full charge has ended (full, or given
+            up) and the car waits only for grid charging to be confirmed off.
         now_ts: clock injection for tests; defaults to time.time().
     """
     now = float(now_ts if now_ts is not None else time.time())
@@ -676,6 +685,19 @@ def compute_plan(
         return _plan("off", f"stale telemetry ({telemetry_age_s:.0f}s old)")
     if current_soc_pct is None:
         return _plan("off", "missing telemetry (soc)")
+
+    # A periodic full charge is due or running: the same hold as the balance
+    # window, named for what it is. Ahead of the grid-charging yield so the
+    # status line says why the car waits for the whole of a grid full charge
+    # (car 1.3 kW + grid charging 0.94 kW + home 0.46 kW is far above what
+    # the outlet supplies).
+    if balance_due and full_charge_due:
+        why = (full_charge_reason or "").strip() or "full charge to 100% due"
+        if not why.startswith("full charge"):
+            why = "full charge due: " + why
+        until = ("grid charging is confirmed off" if full_charge_stopping
+                 else "the battery reaches 100% so the packs can balance")
+        return _plan("off", f"{why} — car charging held OFF until {until}")
 
     # Hard yield to grid charging. Comes BEFORE the forecast check so
     # it wins even when the projection says we have headroom — the
