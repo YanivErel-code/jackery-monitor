@@ -19,6 +19,15 @@ of the nine slow or failed ones began with 2-30 W of solar (delays of 17, 26,
 34 and 71 minutes). Nothing is broken in that state, so the verdict stays
 "pending" while the panels are in that band, for up to WEAK_SOLAR_GRACE_S.
 
+A periodic full charge (full_charge.py) holds the plug on through the day
+on purpose, one long run to 100%. The Jackery charges from the sun first, so
+once the panels give what the battery takes (its slow last percent comes
+there with packs at 92-98% in daylight, seen in the closed loop) the AC
+input reads 0 W with nothing wrong. During such a run, with the panels above
+the weak-light band, the verdict is "solar" instead of "not_charging". A
+battery at 99% or more is "full" already; at night a dead charger is still
+reported.
+
 Pure functions only; callers fetch rows and decide what to do with the
 verdict.
 """
@@ -70,7 +79,8 @@ def _bucket_ac_w(row: Mapping) -> float:
 def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
            soc_pct: float | None = None, grace_s: float = GRACE_S,
            recent_window_s: float = RECENT_WINDOW_S, min_ac_w: float = MIN_AC_W,
-           max_telemetry_age_s: float = MAX_TELEMETRY_AGE_S) -> dict:
+           max_telemetry_age_s: float = MAX_TELEMETRY_AGE_S,
+           full_charge_run: bool = False) -> dict:
     """Classify whether commanded charging is physically happening.
 
     ``buckets`` are samples rows for the device covering at least
@@ -83,6 +93,9 @@ def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
                              in weak light (``waiting_on`` = "weak_sunlight")
       charging               AC input >= min_ac_w within the recent window
       full                   no AC input but SOC is at/above FULL_SOC_PCT
+      solar                  no AC input during a full charge's run
+                             (``full_charge_run``) while the panels give more
+                             than WEAK_SOLAR_MAX_W (``waiting_on`` = "sun")
       telemetry_unavailable  cannot judge: no fresh device telemetry
       not_charging           ON past grace, fresh telemetry, AC input ~0 W
     """
@@ -123,6 +136,9 @@ def assess(*, on_since: float | None, now: float, buckets: Iterable[Mapping],
                         if float(row["bucket"]) + 60 > window_start), default=0.0)
     if WEAK_SOLAR_MIN_W <= recent_solar <= WEAK_SOLAR_MAX_W and on_for < WEAK_SOLAR_GRACE_S:
         result.update(status="pending", waiting_on="weak_sunlight")
+        return result
+    if full_charge_run and recent_solar > WEAK_SOLAR_MAX_W:
+        result.update(status="solar", waiting_on="sun")
         return result
     reference = last_ac_ts + 60 if last_ac_ts is not None else on_since
     result["minutes_without_ac"] = round(max(0.0, now - reference) / 60, 1)

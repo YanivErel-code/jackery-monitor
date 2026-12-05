@@ -84,7 +84,8 @@ TOP_OFF_FROM_PCT = 95.0
 MAX_TOP_OFF_ALLOWANCE_H = 8.0
 
 # Safety bound on one grid run, and the wait before the next attempt. Time
-# on a laundry or manual hold does not count. A run gets at least
+# on a laundry or manual hold does not count, and the bound grows by 1.5x
+# what a hold drained (and by nothing else). A run gets at least
 # RUN_SPARE_H beyond its estimate: on 2026-10-16 the packs reached 100% one
 # after another over about 6 h, which a run from 97% (estimate about 3.4 h)
 # would not get from 1.5x alone.
@@ -226,6 +227,24 @@ def full_moments(minutes: Sequence[tuple[float, float | None, float | None]],
         if full or (run_from is not None and ts - run_from >= BMS_DONE_S - 60):
             found.append(int(ts))
     return found
+
+
+def open_draw_ts(minutes: Sequence[tuple[float, float | None, float | None]],
+                 grid_on: Sequence[tuple[float, float]], until: float) -> float | None:
+    """The latest minute in which the charger took BMS_DRAW_W or more inside
+    the grid-charging span still on at `until`; None when grid charging is
+    not on then, or has not drawn that much in this span.
+
+    A history scan that reads only the newest rows starts its next scan
+    there, so the BMS-finished rule still sees the draw that came before a
+    long, slow top-off, as a scan of the whole history does."""
+    current = [(start, end) for start, end in grid_on if start <= until < end]
+    if not current:
+        return None
+    start, end = current[-1]
+    draws = [float(row[0]) for row in minutes
+             if start <= float(row[0]) < end and (_number(row[2]) or 0.0) >= BMS_DRAW_W]
+    return max(draws) if draws else None
 
 
 def charger_idle_since(minutes: Sequence[tuple[float, float | None, float | None]],
@@ -477,8 +496,8 @@ def run_limit_s(estimate_h: float | None) -> float:
 
 def run_bound_s(run: dict[str, Any]) -> float:
     """Seconds of charging a run may take without reaching full: run_limit_s
-    of its estimate, or more once a hold has re-based it (`bound_s`, see
-    rebased_after_hold)."""
+    of its estimate, or more once a hold that drained the battery has grown
+    it (`bound_s`, see rebased_after_hold)."""
     bound = _number(run.get("bound_s"))
     return bound if bound is not None else run_limit_s(_number(run.get("estimate_h")))
 
@@ -504,16 +523,28 @@ def with_hold(run: dict[str, Any], now: float, hold: bool) -> dict[str, Any]:
     return run
 
 
-def rebased_after_hold(run: dict[str, Any], now: float, need_h: float | None) -> dict[str, Any]:
-    """A run whose hold has just ended, with its safety bound re-based on the
-    need from the battery as it is now: the home drained it during the hold
-    (a two-day manual hold empties it), so the estimate made at the start no
-    longer says how long the rest takes. The run may charge at least
-    run_limit_s(need) more from here; the bound never shrinks."""
-    if need_h is None:
+def held_with_need(run: dict[str, Any], need_h: float | None) -> dict[str, Any]:
+    """A run on hold, with the hours it needed to reach full when the hold
+    began (`held_need_h`, recorded once per hold; at the first tick that
+    knows it, should the hold's first tick not)."""
+    if need_h is None or _number(run.get("held_need_h")) is not None:
         return run
-    bound = max(run_bound_s(run), run_charging_s(run, now) + run_limit_s(need_h))
-    return {**run, "bound_s": round(bound, 1), "need_after_hold_h": round(need_h, 2)}
+    return {**run, "held_need_h": round(need_h, 3)}
+
+
+def rebased_after_hold(run: dict[str, Any], need_h: float | None) -> dict[str, Any]:
+    """A run whose hold has just ended, with its safety bound grown by what
+    the hold cost: the home drained the battery meanwhile (a two-day manual
+    hold empties it), so the run may charge RUN_OVERRUN_FACTOR times the
+    extra hours it now needs (`need_h` against `held_need_h`) longer, past
+    MAX_RUN_S if it must. A hold that drained nothing adds nothing, so holds
+    that keep coming never keep a run that cannot reach full going."""
+    before = _number(run.get("held_need_h"))
+    rest = {key: value for key, value in run.items() if key != "held_need_h"}
+    if need_h is None or before is None:
+        return rest
+    grown = max(0.0, need_h - before) * RUN_OVERRUN_FACTOR * 3600.0
+    return {**rest, "bound_s": round(run_bound_s(run) + grown, 1), "need_after_hold_h": round(need_h, 2)}
 
 
 def reached_full(run: dict[str, Any] | None, last_full_ts: float | None) -> bool:
@@ -564,6 +595,7 @@ def _base(info: dict[str, Any], failed_ts: float | None) -> dict[str, Any]:
         "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
         "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
         "stopping": False, "car_released": False, "paused": False, "dry_run": False,
+        "plug_left_on": False,
     }
 
 
@@ -572,6 +604,8 @@ CAR_RELEASED_REASON = "full charge due: grid charging is off, so the car is char
 HOLD_CAR_RELEASED_REASON = "full charge due: grid charging is on hold, so the car is charging again"
 PAUSED_REASON = "full charge paused by the hold; it carries on when the hold ends"
 DRY_RUN_NOTE = " (test mode: nothing is switched)"
+PACKS_MISSING_TITLE = "Full charge stopped: 100% could not be confirmed (pack readings missing)"
+NOT_FULL_TITLE = "Full charge stopped: could not reach 100%"
 HANDED_OVER_NOTE = "; grid charging carries on as planned"
 
 
@@ -589,15 +623,32 @@ def handed_over(run: dict[str, Any] | None) -> bool:
     return run is not None and _number(run.get("handed_over_ts")) is not None
 
 
+def off_pending_since(run: dict[str, Any] | None) -> float | None:
+    """When the first OFF the plug did not confirm was sent for an ended run
+    (the server stamps it); None before that."""
+    return None if run is None else _number(run.get("off_pending_since"))
+
+
 def gave_up(run: dict[str, Any] | None) -> bool:
     """The run has given up (`failed_ts` in it) and waits for its OFF."""
     return run is not None and _number(run.get("failed_ts")) is not None
 
 
+def packs_went_quiet(reason: str | None) -> bool:
+    """A failure (or its retry wording) that is about pack readings that
+    stopped, not a battery that could not reach 100%."""
+    return bool(reason) and ("packs have not reported" in reason or "pack readings missing" in reason)
+
+
+def failure_title(reason: str | None) -> str:
+    """The Activity and alert title of a failed full charge, truthfully."""
+    return PACKS_MISSING_TITLE if packs_went_quiet(reason) else NOT_FULL_TITLE
+
+
 def _retry_reason(retry_ts: float, tz: tzinfo, failed_reason: str | None) -> str:
     """While a failed attempt waits to be retried: what happened, truthfully
     (pack readings missing is not "could not reach 100%")."""
-    if failed_reason and "packs have not reported" in failed_reason:
+    if packs_went_quiet(failed_reason):
         return f"full charge could not confirm 100% (pack readings missing); trying again on {_date(retry_ts, tz)}"
     return f"full charge could not reach 100%; trying again on {_date(retry_ts, tz)}"
 
@@ -649,8 +700,8 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     `pause_until` (an hour after the plug was last switched off) holds a new
     start back so no pause is shorter than an hour. `hold` (laundry or
     manual) pauses a run without ending it; its time does not count toward
-    the safety bound, and when it ends the bound is re-based on what is
-    left to charge (rebased_after_hold). `forecast_hours` (the no-grid
+    the safety bound, and when it ends the bound grows by what the hold
+    drained (rebased_after_hold). `forecast_hours` (the no-grid
     forecast) gives the SOC the battery will have when a scheduled run
     starts. `sun_was_missed`: the sun was waited for once this due period
     and did not finish it. `grid_available` is False when no grid run can
@@ -698,8 +749,11 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
     if run is not None:
         resumed = not hold and _number(run.get("held_since")) is not None
         run = with_hold(run, now, hold)
-        if resumed and soc_pct is not None and capacity_wh:
-            run = rebased_after_hold(run, now, hours_for(soc_pct))
+        need_now = hours_for(soc_pct) if soc_pct is not None and capacity_wh else None
+        if hold:
+            run = held_with_need(run, need_now)
+        elif resumed:
+            run = rebased_after_hold(run, need_now)
         started = float(run["started_ts"])
         estimate = _number(run.get("estimate_h"))
         charged_s = run_charging_s(run, now)
@@ -787,13 +841,18 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
              last_full_ts: float | None, failed_ts: float | None, run: dict[str, Any] | None,
              planned: dict[str, Any] | None, grid_available: bool,
              car_hold_ends_ts: float | None = None, dry_run: bool = False,
-             failed_reason: str | None = None) -> dict[str, Any]:
+             failed_reason: str | None = None,
+             plug_left_on_until: float | None = None) -> dict[str, Any]:
     """The status without a forecast: for the car hold, the pages and alerts.
 
     `planned` is the latest `decide` result for this device (with
     `planned_at`); it supplies the state of a due full charge (waiting for
     the sun, scheduled, not possible) while it is current: made in the last
-    PLAN_FRESH_S while the same due date applied."""
+    PLAN_FRESH_S while the same due date applied. `plug_left_on_until`: a run
+    was cut short (grid charging switched to test mode or off, or its plug
+    removed) while the grid plug's last executed command was ON; until then
+    (a week at most) the car waits as for a run stopping (`plug_left_on`),
+    test mode included, since the plug may still be charging."""
     info = due_info(enabled=enabled, every_months=every_months, last_full_ts=last_full_ts,
                     failed_ts=failed_ts, now=now, tz=tz)
     out = _base(info, failed_ts)
@@ -843,6 +902,10 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
             out.update(car_released=True, reason=HOLD_CAR_RELEASED_REASON)
     else:
         out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
+    if enabled and plug_left_on_until is not None and now < plug_left_on_until:
+        out.update(stopping=True, plug_left_on=True, car_released=False, reason=(
+            "full charge cut short with the grid plug on; car charging waits until automatic grid "
+            f"charging switches the plug off, or until {_date(plug_left_on_until, tz)}"))
     return out
 
 
@@ -850,8 +913,13 @@ def holds_car(status: dict[str, Any] | None) -> bool:
     """Car charging from excess solar waits while a full charge is due or
     running, and until the plug is off after it (`stopping`); not once a
     due period without a grid run (or under a long manual hold) has used its
-    days (`car_released`), and never in test mode (`dry_run`)."""
-    if not status or status.get("dry_run"):
+    days (`car_released`), and in test mode (`dry_run`) only while a run cut
+    short may have left the grid plug on (`plug_left_on`)."""
+    if not status:
+        return False
+    if status.get("plug_left_on"):
+        return True
+    if status.get("dry_run"):
         return False
     if status.get("stopping"):
         return True
@@ -861,7 +929,7 @@ def holds_car(status: dict[str, Any] | None) -> bool:
 
 PUBLIC_KEYS = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state", "starts_ts",
                "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts", "car_released",
-               "stopping", "paused", "dry_run")
+               "stopping", "paused", "dry_run", "plug_left_on")
 
 
 def public(status: dict[str, Any]) -> dict[str, Any]:
@@ -903,6 +971,7 @@ def _normal(entry: Any) -> dict[str, Any]:
         "completed_ts": _number(entry.get("completed_ts")),
         "due_since": _number(entry.get("due_since")),
         "sun_wait_ts": _number(entry.get("sun_wait_ts")),
+        "plug_left_on_ts": _number(entry.get("plug_left_on_ts")),
     }
 
 

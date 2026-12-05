@@ -166,3 +166,26 @@ test('the excess-solar page says the full charge replaces its balance settings w
   assert.match(rules, /const balanceAt = adv\.findIndex\(\(s\) => s\.key\.startsWith\('balance_'\)\);/);
   assert.match(rules, /if \(note && balanceAt >= 0\) advanced\.splice\(balanceAt, 0, el\('p', \{ class: 'muted small', text: note \}\)\);/);
 });
+
+test('a full charge cut short with the grid plug on: the line and the car page say why the car waits', () => {
+  const hold = fn(rules, 'solarHoldText');
+  const cut = { ...base, due: true, state: 'scheduled', dry_run: true, stopping: true, plug_left_on: true,
+    reason: 'full charge cut short with the grid plug on; car charging waits until automatic grid charging switches the plug off, or until Dec 11' };
+  assert.equal(line(cut, PST),
+    'Full charge cut short with the grid plug on; car charging waits until automatic grid charging switches the plug off, or until Dec 11.');
+  assert.equal(hold(cut),
+    'Car charging is held off: a full charge was cut short with the grid plug on, so the car waits until grid charging switches it off (at most a week).');
+  // A given-up run cut short the same way says the same.
+  assert.equal(line({ ...cut, state: 'could_not_finish', failed_ts: base.due_ts, due_ts: base.due_ts }, PST), line(cut, PST));
+});
+
+test('the charge check line: the sun covering the battery during the charge to 100% is not a fault', () => {
+  const check = fn(v2, 'verificationCheck');
+  assert.deepEqual(Array.from(check({ status: 'solar', waiting_on: 'sun' })), ['ok', 'Plug is on, the sun is charging the battery',
+    'During the charge to 100% the battery takes the sun first, so the grid input reads 0 W for now. Nothing needs fixing.']);
+  assert.equal(check({ status: 'not_charging' })[0], 'alert');
+  assert.equal(check({ status: 'charging' })[1], 'Charging confirmed');
+  assert.equal(check({ status: 'pending', waiting_on: 'weak_sunlight' })[0], 'warn');
+  assert.equal(check({ status: 'idle' })[1], 'Charge check is ready');
+  assert.match(v2, /checks\.push\(verificationCheck\(o\.verification\)\);/);
+});

@@ -554,3 +554,12 @@ def test_a_grid_plug_that_does_not_confirm_off_after_a_full_charge_is_an_alert(c
     assert "full_charge_plug" not in alerts.conditions(_facts(full_charge={**full, "plug_stuck_ts": None}), config)
     config["rules"]["full_charge_plug"]["enabled"] = False
     assert alerts.conditions(_facts(full_charge=full), config) == {}
+
+
+def test_a_full_charge_stopped_because_the_packs_went_quiet_is_titled_so(config):
+    for reason in ("full charge stopped: the battery stopped taking charge, but the packs have not reported "
+                   "since 1 PM, so 100% could not be confirmed; trying again on Dec 11",
+                   "full charge could not confirm 100% (pack readings missing); trying again on Dec 11"):
+        full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1_800_000_000, "reason": reason}
+        alert = alerts.conditions(_facts(full_charge=full), config)["full_charge_failed"]
+        assert alert.title == "Full charge stopped: 100% could not be confirmed (pack readings missing)"

@@ -380,8 +380,13 @@ def test_a_hold_pauses_the_run_without_ending_it():
     run = {"started_ts": EVENING - 3600, "estimate_h": 8.0}
     out = decide(run=run, hold=True)
     assert out["state"] == "charging" and out["action"] == "off"
-    assert out["run"] == {**run, "held_since": EVENING}
+    # The hours still needed when the hold began are kept (see the bound).
+    need = fc.hours_needed(85.0, 30240, 811.0, 3.0)
+    assert out["run"] == {**run, "held_since": EVENING, "held_need_h": round(need, 3)}
     assert decide(run=run)["action"] == "on"
+    # Recorded once per hold: later ticks of the same hold keep it.
+    later = decide(run=out["run"], hold=True, now=EVENING + 3600, soc_pct=80.0)
+    assert later["run"]["held_need_h"] == round(need, 3)
 
 
 def test_time_on_hold_does_not_count_toward_the_safety_bound():
@@ -394,7 +399,8 @@ def test_time_on_hold_does_not_count_toward_the_safety_bound():
     on_hold = {"started_ts": EVENING - 37 * 3600, "estimate_h": 30.0, "held_since": EVENING - 2 * 3600,
                "held_s": 3600.0}
     out = decide(run=on_hold, hold=True)
-    assert out["action"] == "off" and out["event"] is None and out["run"] == on_hold
+    assert out["action"] == "off" and out["event"] is None
+    assert out["run"] == {**on_hold, "held_need_h": round(fc.hours_needed(85.0, 30240, 811.0, 3.0), 3)}
     resumed = decide(run=on_hold)
     assert resumed["action"] == "on" and resumed["run"]["held_s"] == 3 * 3600.0
     assert resumed["run"]["held_since"] is None
@@ -576,23 +582,53 @@ def test_a_run_that_gave_up_holds_the_car_until_its_off_is_confirmed():
     assert done["state"] == "could_not_finish" and not fc.holds_car(done)
 
 
-def test_after_a_hold_the_bound_is_worked_out_again_from_what_is_left():
-    # A two-day manual hold 6 h into a 19 h run empties the battery: the
-    # bound from the start's estimate (28.5 h of charging) would end the run
-    # as "could not reach 100%" long before it could get there.
+def test_after_a_hold_the_bound_grows_by_what_the_hold_drained():
+    # A two-day manual hold 6 h into a 19 h run empties the battery (70% ->
+    # 5%): the bound from the start's estimate (28.5 h of charging) would
+    # end the run as "could not reach 100%" long before it could get there.
+    # It grows by 1.5x the hours the drain added, past 36 h if it must.
+    need_then = fc.hours_needed(70.0, 30240, 811.0, 3.0)
     run = {"started_ts": EVENING - 54 * 3600, "estimate_h": 19.0, "held_since": EVENING - 48 * 3600,
-           "held_s": 0.0}
+           "held_s": 0.0, "held_need_h": round(need_then, 3)}
     resumed = decide(run=run, soc_pct=5.0)
     need = fc.hours_needed(5.0, 30240, 811.0, 3.0)
     assert resumed["action"] == "on" and resumed["run"]["need_after_hold_h"] == pytest.approx(need, abs=0.01)
-    assert resumed["run"]["bound_s"] == pytest.approx(6 * 3600 + fc.run_limit_s(need), abs=1)
-    assert resumed["run"]["resumed_ts"] == EVENING
+    bound = fc.run_limit_s(19.0) + (need - need_then) * 1.5 * 3600
+    assert bound > fc.MAX_RUN_S
+    assert resumed["run"]["bound_s"] == pytest.approx(bound, abs=2)
+    assert "held_need_h" not in resumed["run"] and resumed["run"]["resumed_ts"] == EVENING
     assert decide(run=resumed["run"], now=EVENING + 25 * 3600)["action"] == "on"       # 31 h charged
-    # The re-based bound still ends a run that cannot get there.
-    assert decide(run=resumed["run"], now=EVENING + fc.run_limit_s(need) + 60)["event"] == "failed"
-    # A short hold that drained little never shortens the bound.
-    short = {"started_ts": EVENING - 10 * 3600, "estimate_h": 19.0, "held_since": EVENING - 1800}
-    assert fc.run_bound_s(decide(run=short, soc_pct=95.0)["run"]) == fc.run_limit_s(19.0)
+    # The grown bound still ends a run that cannot get there.
+    assert decide(run=resumed["run"], now=EVENING + bound - 6 * 3600 + 60)["event"] == "failed"
+    # A hold that drained nothing adds nothing.
+    short = {"started_ts": EVENING - 10 * 3600, "estimate_h": 19.0, "held_since": EVENING - 1800,
+             "held_need_h": round(fc.hours_needed(95.0, 30240, 811.0, 3.0), 3)}
+    assert fc.run_bound_s(decide(run=short, soc_pct=95.0)["run"]) == pytest.approx(fc.run_limit_s(19.0), abs=2)
+
+
+def test_holds_that_keep_coming_do_not_keep_a_stuck_run_going():
+    # One pack never gets past 98%: the battery stays at 98% whatever the
+    # charge. A 40-minute laundry hold every 8 h of charging drains nothing
+    # (the SOC reads the same after it), so the run still gives up at the
+    # bound its estimate gave, not 8 h later at every hold.
+    start = EVENING
+    run = decide(now=start, sunrise_ts=start - 600, soc_pct=98.0)["run"]
+    bound = fc.run_bound_s(run)
+    now, out = start, None
+    for _ in range(12):
+        for _hour in range(8):
+            now += 3600
+            out = decide(run=run, now=now, soc_pct=98.0)
+            if out["event"] == "failed":
+                break
+            run = out["run"]
+        if out["event"] == "failed":
+            break
+        run = decide(run=run, now=now + 300, soc_pct=98.0, hold=True)["run"]
+        now += 2700
+        run = decide(run=run, now=now, soc_pct=98.0)["run"]
+    assert out["event"] == "failed"
+    assert fc.run_charging_s(out["run"], now) <= bound + 3600
 
 
 def test_charger_idle_needs_real_power_first_then_quiet_minutes():
@@ -679,3 +715,50 @@ def test_waiting_after_the_packs_went_quiet_says_so_not_could_not_reach_100():
     status = fc.standing(now=EVENING, tz=LA, enabled=True, every_months=1, last_full_ts=LAST_FULL,
                          failed_ts=failed, run=None, planned=None, grid_available=True, failed_reason=quiet)
     assert status["reason"] == out["reason"]
+
+
+# ---------- round 4 ----------
+def test_a_hold_is_not_the_battery_no_longer_taking_charge():
+    # The packs went quiet and the charger takes 0 W because a hold switched
+    # the plug off: that is no reason to give the run up.
+    run = {"started_ts": EVENING - 6 * 3600, "estimate_h": 8.0}
+    quiet, idle = EVENING - 5 * 3600, EVENING - 1800
+    held = decide(run=run, hold=True, packs_quiet_since=quiet, charger_idle_since=idle)
+    assert held["state"] == "charging" and held["paused"] is True and held["event"] is None
+    assert decide(run=run, packs_quiet_since=quiet, charger_idle_since=idle)["event"] == "failed"
+
+
+def test_the_draw_carried_to_the_next_scan_is_the_last_one_in_grid_charging_still_on():
+    rows = [(T0 + i * 60, 99, 900 if i < 5 else 120) for i in range(40)]
+    assert fc.open_draw_ts(rows, [(T0 - 600, T0 + 3000)], T0 + 2400) == T0 + 240
+    assert fc.open_draw_ts(rows, [(T0 - 600, T0 + 2000)], T0 + 2400) is None      # grid charging ended
+    assert fc.open_draw_ts(rows, [(T0 - 600, T0 + 120), (T0 + 180, T0 + 3000)], T0 + 2400) == T0 + 240
+    assert fc.open_draw_ts(rows, [(T0 + 600, T0 + 3000)], T0 + 2400) is None      # drew before this span
+    assert fc.open_draw_ts([], [(T0, T0 + 3000)], T0 + 60) is None
+
+
+def test_a_run_cut_short_with_the_plug_on_holds_the_car_even_in_test_mode():
+    kwargs = {"now": EVENING, "tz": LA, "enabled": True, "every_months": 3, "last_full_ts": None,
+              "failed_ts": None, "run": None, "planned": None, "grid_available": False}
+    plain = fc.standing(dry_run=True, **kwargs)
+    assert plain["dry_run"] is True and not fc.holds_car(plain)
+    cut = fc.standing(dry_run=True, plug_left_on_until=EVENING + 7 * 86400, **kwargs)
+    assert cut["plug_left_on"] is True and cut["stopping"] is True and fc.holds_car(cut)
+    assert cut["reason"] == ("full charge cut short with the grid plug on; car charging waits until automatic "
+                             "grid charging switches the plug off, or until Dec 11")
+    assert fc.public(cut)["plug_left_on"] is True
+    over = fc.standing(dry_run=True, plug_left_on_until=EVENING, **kwargs)
+    assert not fc.holds_car(over)
+    # Grid charging off past its week (car released) is held again while the plug may be on.
+    off = fc.standing(car_hold_ends_ts=EVENING - 60, plug_left_on_until=EVENING + 60, **kwargs)
+    assert off["car_released"] is False and fc.holds_car(off)
+    assert not fc.holds_car(fc.standing(**{**kwargs, "enabled": False}, plug_left_on_until=EVENING + 60))
+
+
+def test_a_failure_is_titled_by_what_happened():
+    assert fc.failure_title("full charge stopped: could not reach 100% in 22 h of charging") == (
+        "Full charge stopped: could not reach 100%")
+    assert fc.failure_title("full charge stopped: the battery stopped taking charge, but the packs have not "
+                            "reported since 1 PM, so 100% could not be confirmed") == (
+        "Full charge stopped: 100% could not be confirmed (pack readings missing)")
+    assert fc.failure_title(None) == "Full charge stopped: could not reach 100%"

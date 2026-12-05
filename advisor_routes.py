@@ -383,6 +383,32 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-05T07:30:00+00:00",
+            "subsystem": "smart_charge/solar_charge",
+            "summary": (
+                "PERIODIC FULL CHARGE, round 3. After a laundry or manual hold "
+                "the safety bound now grows only by 1.5x the hours the hold "
+                "drained (run held_need_h at the hold's start against the need "
+                "at its end); holds that drain nothing add nothing, so a run "
+                "that cannot reach 100% still gives up. An ended run whose OFF "
+                "the plug does not confirm (hand-overs included) stamps "
+                "off_pending_since; 'Grid plug did not switch off' counts 30 "
+                "minutes from it. Switching smart charge to test mode or off, "
+                "or removing its plug, in the middle of a run keeps the car "
+                "held while the last executed grid command is ON, at most "
+                "balance_max_window_days (reasons 'full charge cut short with "
+                "the grid plug on'); test mode still switches nothing. The "
+                "history scan carries the charger's last 200 W draw across "
+                "scans, so a slow top-off is found as a full scan finds it. "
+                "Stops because the pack readings went missing are titled "
+                "'100% could not be confirmed (pack readings missing)'. "
+                "During a full charge's run, AC input at 0 W while the panels "
+                "give over 150 W is charge_verification status 'solar' "
+                "(expected: the sun covers what the battery takes), not "
+                "'not_charging'."
+            ),
+        },
+        {
             "ts_iso": "2026-12-05T06:00:00+00:00",
             "subsystem": "smart_charge/solar_charge",
             "summary": (

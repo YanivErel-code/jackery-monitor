@@ -27,6 +27,8 @@ import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import full_charge
+
 log = logging.getLogger("alerts")
 
 
@@ -287,7 +289,10 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
             priority="low", page="charging", key=str(int(full["done_ts"])))
     if on("full_charge_failed") and full.get("enabled") and full.get("state") == "could_not_finish":
         found["full_charge_failed"] = Alert(
-            "full_charge_failed", "Full charge could not reach 100%",
+            "full_charge_failed",
+            # Pack readings that stopped are not a battery that could not reach 100%.
+            full_charge.PACKS_MISSING_TITLE if full_charge.packs_went_quiet(full.get("reason"))
+            else "Full charge could not reach 100%",
             _sentence(full.get("reason")) or "The battery did not reach 100%.",
             page="charging", key=str(int(full["failed_ts"])) if full.get("failed_ts") else "not_possible")
     if on("full_charge_plug") and full.get("plug_stuck_ts"):

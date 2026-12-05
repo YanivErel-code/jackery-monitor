@@ -2178,12 +2178,14 @@ def _smart_charge_elapsed_on_seconds(device_sn: str, *, since: float, until: flo
 
 
 async def _smart_charge_verify_charging(device_sn: str, host: str | None, *, now: float,
-                                        soc_pct: float | None) -> dict:
+                                        soc_pct: float | None, full_charge_run: bool = False) -> dict:
     """Did the open ON command actually produce AC input? Read-only.
 
     On a not_charging verdict the plug is re-read (status only, never
     toggled) so the warning can say whether the plug or the charger path
-    failed. Logged once per ON run."""
+    failed. Logged once per ON run. `full_charge_run`: a periodic full
+    charge holds the plug on (no AC input is expected while the sun covers
+    what the battery takes; see charge_verify)."""
     import charge_verify
 
     with state.energy._conn() as connection:
@@ -2197,7 +2199,8 @@ async def _smart_charge_verify_charging(device_sn: str, host: str | None, *, now
             """SELECT bucket, ac_input_wh, last_ac_input_w, last_solar_w, last_source_ts FROM samples
                WHERE device_sn=? AND bucket>=? ORDER BY bucket""",
             (device_sn, int(on_since // 60 * 60)))]
-    verdict = charge_verify.assess(on_since=on_since, now=now, buckets=buckets, soc_pct=soc_pct)
+    verdict = charge_verify.assess(on_since=on_since, now=now, buckets=buckets, soc_pct=soc_pct,
+                                   full_charge_run=full_charge_run)
     if verdict["status"] != "not_charging":
         return verdict
     plug_is_on = None
@@ -2325,7 +2328,8 @@ def _smart_charge_run_active(device_sn: str, *, now: float, sunrise: float | Non
 # ---------- Periodic full charge (full_charge.py) ----------
 # Full charges found in history, per device: read once over LOOKBACK_DAYS,
 # then only the newest rows (re-reading FULL_CHARGE_RESCAN_S so a pack
-# reading stored late, or the 20-minute BMS rule, still counts).
+# reading stored late, or the 20-minute BMS rule, still counts, and from the
+# charger's last draw in grid charging still on: full_charge.open_draw_ts).
 FULL_CHARGE_SCAN_TTL_S = 60
 FULL_CHARGE_RESCAN_S = 2 * 3600
 _FULL_CHARGE_SCAN: dict[str, dict] = {}
@@ -2379,11 +2383,17 @@ def _full_charge_history(device_sn: str, now: float) -> dict:
             return cached
         since = (cached["scanned_until"] - FULL_CHARGE_RESCAN_S if cached
                  else now - full_charge.LOOKBACK_DAYS * 86400)
+        if cached and cached.get("draw_ts") is not None:
+            # The BMS-finished rule needs the charger's draw earlier in the
+            # same stretch of grid charging: read from there (a slow top-off
+            # can outlast the rescan), at most a safety bound's length back.
+            since = min(since, max(cached["draw_ts"], now - full_charge.MAX_RUN_S))
         evidence = state.energy.full_charge_evidence(device_sn, since, now)
         moments = full_charge.full_moments(evidence["minutes"], evidence["packs"], evidence["grid_on"])
         found = full_charge.add_moments(cached["episodes"] if cached else [], moments)[-20:]
         result = {"checked_at": now, "scanned_until": now, "episodes": found,
-                  "last_full_ts": found[-1][1] if found else None}
+                  "last_full_ts": found[-1][1] if found else None,
+                  "draw_ts": full_charge.open_draw_ts(evidence["minutes"], evidence["grid_on"], now)}
         _FULL_CHARGE_SCAN[device_sn] = result
     previous = cached["last_full_ts"] if cached else None
     if (result["last_full_ts"] is not None and result["last_full_ts"] != previous and cached
@@ -2423,6 +2433,16 @@ def _full_charge_manual_hold(cfg: dict) -> bool:
     return bool(cfg.get("lg_interlock_enabled") and cfg.get("lg_manual_hold"))
 
 
+def _full_charge_car_hold_days(device_sn: str) -> int:
+    """The longest car hold without a grid run: the excess-solar balance
+    window's `balance_max_window_days`, 7 if unset."""
+    try:
+        days = int(solar_charge.get_config(device_sn).get("balance_max_window_days") or 0)
+    except Exception:
+        days = 0
+    return days if days > 0 else full_charge.NO_GRID_CAR_HOLD_DAYS
+
+
 def _full_charge_hold_ends(device_sn: str, cfg: dict, entry: dict, now: float, tz) -> float | None:
     """With no grid run possible (or the manual hold on), when the car hold
     of this due period ends: the excess-solar balance window's
@@ -2430,13 +2450,23 @@ def _full_charge_hold_ends(device_sn: str, cfg: dict, entry: dict, now: float, t
     while a grid run can happen."""
     if _full_charge_grid(cfg) and not _full_charge_manual_hold(cfg):
         return None
-    try:
-        days = int(solar_charge.get_config(device_sn).get("balance_max_window_days") or 0)
-    except Exception:
-        days = 0
     return full_charge.no_grid_hold_ends_ts(
-        entry["due_since"], now, cfg["full_charge_every_months"],
-        days if days > 0 else full_charge.NO_GRID_CAR_HOLD_DAYS, tz)
+        entry["due_since"], now, cfg["full_charge_every_months"], _full_charge_car_hold_days(device_sn), tz)
+
+
+def _full_charge_plug_left_on(device_sn: str, since: float, now: float) -> bool:
+    """A run cut short at `since` may have left the grid plug on: the last
+    executed smart-charge command is ON, and the run was cut short under
+    _full_charge_car_hold_days ago (the car is never held without a limit)."""
+    if not 0 <= now - since < _full_charge_car_hold_days(device_sn) * 86400:
+        return False
+    with state.energy._conn() as connection:
+        row = connection.execute(
+            """SELECT action FROM smart_charge_decisions
+               WHERE device_sn=? AND decided_at>=? AND decided_at<=?
+                 AND mode='active' AND executed=1 AND action IN ('on','off')
+               ORDER BY decided_at DESC LIMIT 1""", (device_sn, since - 86400, now)).fetchone()
+    return bool(row and row["action"] == "on")
 
 
 def _full_charge_settle(device_sn: str, cfg: dict, history: dict, entry: dict, now: float, *,
@@ -2460,6 +2490,17 @@ def _full_charge_settle(device_sn: str, cfg: dict, history: dict, entry: dict, n
             if full_charge.gave_up(run) and not full_charge.handed_over(run):
                 # It had given up and was waiting for its OFF: keep the failure.
                 changes.update(failed_ts=run["failed_ts"], failed_reason=run.get("failed_reason"))
+            if cfg["full_charge_enabled"]:
+                # Test mode, grid charging off or no plug: nothing will send
+                # the run's OFF, and its last command may have left the plug
+                # on. The car waits while that is so (a week at most).
+                changes["plug_left_on_ts"] = now
+        # That wait ends when an OFF has executed since (or a week passed), a
+        # new run holds the car itself, or the setting is off.
+        left_on = changes.get("plug_left_on_ts", current["plug_left_on_ts"])
+        if left_on is not None and (not cfg["full_charge_enabled"] or changes.get("run", run) is not None
+                                    or not _full_charge_plug_left_on(device_sn, left_on, now)):
+            changes["plug_left_on_ts"] = None
         info = full_charge.due_info(enabled=cfg["full_charge_enabled"],
                                     every_months=cfg["full_charge_every_months"],
                                     last_full_ts=last_full, failed_ts=changes.get("failed_ts", current["failed_ts"]),
@@ -2493,7 +2534,9 @@ def _full_charge_status(device_sn: str, now: float | None = None, *, persist: bo
         failed_ts=entry["failed_ts"], run=entry["run"],
         planned=_FULL_CHARGE_PLANNED.get(device_sn), grid_available=_full_charge_grid(cfg),
         car_hold_ends_ts=_full_charge_hold_ends(device_sn, cfg, entry, now, tz),
-        dry_run=_full_charge_dry_run(cfg), failed_reason=entry["failed_reason"])
+        dry_run=_full_charge_dry_run(cfg), failed_reason=entry["failed_reason"],
+        plug_left_on_until=(entry["plug_left_on_ts"] + _full_charge_car_hold_days(device_sn) * 86400
+                            if entry["plug_left_on_ts"] is not None else None))
     return {**status, "completed_ts": entry["completed_ts"],
             "failed_reason": entry["failed_reason"] if status["failed_ts"] else None}
 
@@ -2539,7 +2582,7 @@ def _full_charge_events(device_sn: str, now: float) -> list[dict]:
               for start, _ in history["episodes"][-5:]]
     if entry["failed_ts"]:
         events.append({"ts": entry["failed_ts"], "kind": "full_charge_failed",
-                       "title": "Full charge stopped: could not reach 100%",
+                       "title": full_charge.failure_title(entry["failed_reason"]),
                        "detail": (entry["failed_reason"] or "")[:140]})
     return events
 
@@ -2757,9 +2800,19 @@ def _full_charge_after_command(device_sn: str, decision: dict | None, *, action:
     """A run that has ended (full, given up, or handed to the planner) is
     cleared once an OFF is confirmed: only then is the car allowed again
     (car 1.3 kW + grid charging 0.94 kW + home 0.46 kW is far above what the
-    outlet supplies). A run given up records its failure then."""
+    outlet supplies). A run given up records its failure then. An OFF the
+    plug did not confirm stamps `off_pending_since` (the first one) on the
+    run, handed-over runs included: the "Grid plug did not switch off" alert
+    counts from it."""
     run = (decision or {}).get("run")
-    if not (decision and decision.get("stopping") and run and executed and action == "off"):
+    if not (decision and decision.get("stopping") and run and action == "off"):
+        return
+    started = run.get("started_ts")
+    if not executed:
+        full_charge.update_state(device_sn, mutate=lambda current: (
+            {"run": {**current["run"], "off_pending_since": now}}
+            if current["run"] is not None and current["run"].get("started_ts") == started
+            and current["run"].get("off_pending_since") is None else {}))
         return
     changes: dict = {"run": None}
     if decision.get("event") == "completed":
@@ -2767,7 +2820,6 @@ def _full_charge_after_command(device_sn: str, decision: dict | None, *, action:
         log.info("full charge: %s full; grid charging off", device_sn)
     elif full_charge.gave_up(run) and not full_charge.handed_over(run):
         changes.update(failed_ts=run["failed_ts"], failed_reason=run.get("failed_reason"), ended_ts=now)
-    started = run.get("started_ts")
     full_charge.update_state(device_sn, mutate=lambda current: (
         changes if current["run"] is not None and current["run"].get("started_ts") == started else {}))
 
@@ -3067,7 +3119,8 @@ async def _smart_charge_evaluate(record: bool = True,
         try:
             verification = await _smart_charge_verify_charging(
                 device_sn, cfg.get("kasa_device_host"), now=time.time(),
-                soc_pct=inputs.get("system_soc_pct"))
+                soc_pct=inputs.get("system_soc_pct"),
+                full_charge_run=bool(full_decision and full_decision["action"] == "on"))
         except Exception as error:
             log.warning("smart_charge charging verification failed: %s", error)
             verification = {"status": "error", "error": str(error)}
@@ -5899,15 +5952,13 @@ def _full_charge_for_alerts(summary: dict[str, Any]) -> dict | None:
 
 
 def _full_charge_plug_stuck_ts(device_sn: str | None, status: dict) -> float | None:
-    """When a full charge ended (full, or given up) whose OFF the grid plug
-    has not confirmed for FULL_CHARGE_PLUG_STUCK_S; None otherwise (and
-    while the planner has the plug after a hand-over)."""
+    """When the first unconfirmed OFF was sent for a full charge that has
+    ended (full, given up, or handed to the planner, whose OFF it then is),
+    once that is FULL_CHARGE_PLUG_STUCK_S ago; None otherwise (no OFF sent
+    yet: the planner may still be charging after a hand-over)."""
     if not device_sn or not status.get("stopping"):
         return None
-    run = full_charge.load_state(device_sn)["run"]
-    if run is None or full_charge.handed_over(run):
-        return None
-    since = run.get("failed_ts") if full_charge.gave_up(run) else status.get("completed_ts")
+    since = full_charge.off_pending_since(full_charge.load_state(device_sn)["run"])
     return since if since is not None and time.time() - since >= FULL_CHARGE_PLUG_STUCK_S else None
 
 

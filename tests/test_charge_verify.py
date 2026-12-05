@@ -129,3 +129,19 @@ def test_weak_light_allowance_runs_out():
     rows = with_solar(minutes(ON, count, 0), 20)
     verdict = charge_verify.assess(on_since=ON, now=ON + count * 60, buckets=rows, soc_pct=52.8)
     assert verdict["status"] == "not_charging"
+
+
+@pytest.mark.parametrize(("solar_w", "full_charge_run", "status"), [
+    (600, True, "solar"),           # a full charge's run in daylight: the sun covers what the battery takes
+    (0, True, "not_charging"),      # at night a dead charger is still reported
+    (600, False, "not_charging"),   # the planner's own charge: as before
+    (100, True, "pending"),         # weak light keeps its own allowance
+])
+def test_a_full_charge_run_in_the_sun_is_not_a_charger_fault(solar_w, full_charge_run, status):
+    rows = with_solar(minutes(ON, 30, 0), solar_w)
+    verdict = charge_verify.assess(on_since=ON, now=ON + 30 * 60, buckets=rows, soc_pct=96.5,
+                                   full_charge_run=full_charge_run)
+    assert verdict["status"] == status
+    assert (charge_verify.warning_text(verdict, plug_is_on=True) is None) is (status != "not_charging")
+    if status == "solar":
+        assert verdict["waiting_on"] == "sun"
