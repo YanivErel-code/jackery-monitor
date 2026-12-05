@@ -59,7 +59,7 @@ def monitor(isolated_data, monkeypatch):
     return mod
 
 
-def add_minutes(mod, start, count, main=100, ac_w=0, packs=100, solar_w=None, input_w=None):
+def add_minutes(mod, start, count, main=100, ac_w=0, packs=100, solar_w=None, input_w=None, clear=True):
     with mod.state.energy._conn() as c:
         for i in range(count):
             ts = start + i * 60
@@ -70,7 +70,8 @@ def add_minutes(mod, start, count, main=100, ac_w=0, packs=100, solar_w=None, in
                 for p in range(5):
                     c.execute("INSERT OR REPLACE INTO battery_packs (ts, parent_sn, pack_sn, soc_pct)"
                               " VALUES (?, 'MAIN', ?, ?)", (ts, f"PACK-{p}", packs))
-    mod._FULL_CHARGE_SCAN.clear()
+    if clear:
+        mod._FULL_CHARGE_SCAN.clear()
 
 
 def advance(mod, monkeypatch, ts):
@@ -351,15 +352,22 @@ def test_a_gap_in_pack_data_does_not_make_main_alone_full(monitor):
     add_minutes(monitor, start, 15, packs=85)
     add_minutes(monitor, start + 15 * 60, 165, packs=None)
     assert monitor._full_charge_history("MAIN", NOW)["last_full_ts"] is None
+    # The packs went quiet hours before main reached 100: still not full.
+    later = NOW - 86400
+    add_minutes(monitor, later - 6 * 3600, 240, main=95, packs=85)
+    add_minutes(monitor, later, 30, packs=None)
+    assert monitor._full_charge_history("MAIN", NOW)["last_full_ts"] is None
 
 
 def test_the_twenty_minute_rule_fires_across_minute_by_minute_scans(monitor):
+    # Each scan reads only the newest rows; the twenty quiet minutes span
+    # many scans, so each re-reads enough of what came before.
     start = NOW - 3600
     _on_ticks(monitor, start - 600, start + 30 * 60)
+    monitor._FULL_CHARGE_SCAN["MAIN"] = {"checked_at": 0, "scanned_until": start - 60,
+                                         "episodes": [], "last_full_ts": None}
     for minute in range(25):
-        add_minutes(monitor, start + minute * 60, 1, main=99, ac_w=10, packs=99)
-        monitor._FULL_CHARGE_SCAN.setdefault("MAIN", {"checked_at": 0, "scanned_until": start - 60,
-                                                      "episodes": [], "last_full_ts": None})
+        add_minutes(monitor, start + minute * 60, 1, main=99, ac_w=10, packs=99, clear=False)
         history = monitor._full_charge_history("MAIN", start + minute * 60 + 61)
     assert history["last_full_ts"] == start + 24 * 60
     assert history["episodes"][0][0] == start + 19 * 60
@@ -669,14 +677,14 @@ async def test_with_the_setting_off_no_tick_reads_full_charge_history(monitor, m
     monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"), "full_charge_enabled": False},
                                     device_sn="MAIN")
 
-    def refuse(*args):
-        raise AssertionError("history read with the setting off")
-
-    monkeypatch.setattr(monitor.state.energy, "full_charge_evidence", refuse)
+    reads = []
+    monkeypatch.setattr(monitor.state.energy, "full_charge_evidence",
+                        lambda *args: reads.append(args) or {"minutes": [], "packs": [], "grid_on": []})
     plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
     assert plan.full_charge["state"] == "idle"
     assert monitor._full_charge_for_alerts({"device_sn": "MAIN"}) is None
     assert monitor._balance_due_for("MAIN", _no_own_balance(monitor), 90)[0] is False
+    assert reads == []
 
 
 async def test_the_first_history_scan_runs_off_the_event_loop(monitor):
@@ -726,6 +734,14 @@ async def test_the_scheduled_start_counts_the_drain_while_it_waits(monitor):
     assert drained.full_charge["state"] == "scheduled"
     assert drained.full_charge["starts_ts"] < flat.full_charge["starts_ts"] - 1800
     assert drained.full_charge["estimate_h"] > flat.full_charge["estimate_h"]
+
+
+async def test_a_forecast_that_only_touches_100_is_not_trusted_with_the_top(monitor):
+    # 100% for one hour, then the home outruns the sun: the BMS's slow last
+    # percent needs more, so the grid does it.
+    monitor.forecast["forecast"][12]["predicted_soc"] = 100.0
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.full_charge["state"] == "charging" and plan.full_charge["sun_ts"] is None
 
 
 async def test_after_a_missed_sun_day_the_grid_does_it(monitor, monkeypatch):
