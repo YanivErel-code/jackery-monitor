@@ -121,6 +121,7 @@
         : sentence(fc.reason) || 'The battery cannot reach 100% at the moment.';
     }
     if (fc.due) {
+      if (fc.car_released) return 'Full charge due: grid charging is off, so the car is charging again.';
       if (fc.state === 'waiting_for_sun') {
         return fc.sun_ts ? 'Due now: waiting for the sun on ' + DAYS[at(fc.sun_ts).getUTCDay()] + '.'
           : 'Due now: waiting for the sun, as grid charging is not on.';
@@ -136,6 +137,7 @@
 
   // The excess-solar status line names a full charge that holds the car off.
   function solarHoldText(fc) {
+    if (fc && fc.enabled && fc.due && fc.car_released) return 'Full charge due: grid charging is off, so the car is charging again.';
     if (!fc || !fc.enabled || !fc.due || !['waiting_for_sun', 'scheduled', 'charging'].includes(fc.state)) return '';
     return fc.state === 'charging'
       ? 'Car charging is held off: the battery is charging to 100% so the packs balance.'

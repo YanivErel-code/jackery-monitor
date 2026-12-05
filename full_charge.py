@@ -39,15 +39,23 @@ FULL_PCT = 100.0
 # A pack counts for a moment if it reported within this many seconds of it.
 # Pack snapshots are stored at most every five minutes, so this spans two.
 PACK_WINDOW_S = 600
-# The device has packs at a moment if any pack reported within this window;
-# then at least one fresh pack reading is needed (main alone is not "full":
-# on 2026-12-03 main read 99% while the packs read 78/89/99/85/80).
-PACK_KNOWN_WINDOW_S = 3600
+# Main alone is not "full": on 2026-12-03 main read 99% while the packs read
+# 78/89/99/85/80. So every pack seen in the day before a moment needs a fresh
+# reading at it, and a device that had packs in the week before needs at
+# least one: a gap in pack data never leaves main to decide on its own.
+PACK_EXPECT_S = 24 * 3600
+PACK_MEMORY_S = 7 * 86400
 # The BMS has finished when, with grid charging on, main and every pack are
-# at 99% or more and the charger has taken under 50 W for 20 minutes.
+# at 99% or more and the unit has taken under 50 W in all (grid and sun) for
+# 20 minutes.
 BMS_DONE_PCT = 99.0
 BMS_DONE_W = 50.0
 BMS_DONE_S = 20 * 60
+# Grid charging counts as on for this long after each executed ON command
+# (the planner repeats it every tick, at most five minutes apart, while a
+# charge runs), and until the next OFF decision. Ticks that stop, or a plug
+# switched off by the laundry interlock without a decision, end it.
+GRID_ON_FRESH_S = 900
 # Full moments closer together than this belong to one full charge.
 EPISODE_GAP_S = 6 * 3600
 # How far back the last full charge is looked for: the longest interval plus a month.
@@ -60,15 +68,28 @@ FORECAST_FULL_PCT = 99.95       # forecast SOC is rounded to 0.1
 
 # Time for the BMS to finish the last few percent on top of the steady
 # charging rate. Stated constant until a past grid full charge measures it
-# (top_off_allowance_h).
+# (top_off_allowance_h). The forecaster climbs straight to 100% with no
+# slowdown, so solar first also wants the forecast to stay at 100% this long.
 TOP_OFF_ALLOWANCE_H = 3.0
 TOP_OFF_FROM_PCT = 95.0
 MAX_TOP_OFF_ALLOWANCE_H = 8.0
 
-# Safety bound on one grid run, and the wait before the next attempt.
+# Safety bound on one grid run, and the wait before the next attempt. Time
+# on a laundry or manual hold does not count. A run gets at least
+# RUN_SPARE_H beyond its estimate: on 2026-10-16 the packs reached 100% one
+# after another over about 6 h, which a run from 97% (estimate about 3.4 h)
+# would not get from 1.5x alone.
 MAX_RUN_S = 36 * 3600
 RUN_OVERRUN_FACTOR = 1.5
+RUN_SPARE_H = 8.0
 RETRY_AFTER_S = 7 * 86400
+
+# A plan older than this no longer says where the full charge stands.
+PLAN_FRESH_S = 15 * 60
+# With no grid run possible (grid charging off, test mode, no plug), the car
+# is held at most this many days of each due period unless the excess-solar
+# settings give their own `balance_max_window_days`.
+NO_GRID_CAR_HOLD_DAYS = 7
 
 STATES = ("idle", "waiting_for_sun", "scheduled", "charging", "could_not_finish")
 
@@ -88,22 +109,37 @@ class _Packs:
                       if _number(ts) is not None and sn)
         self.rows = rows
         self.times = [row[0] for row in rows]
+        self.seen: dict[str, list[float]] = {}
+        for stamp, sn, _soc in rows:
+            self.seen.setdefault(sn, []).append(stamp)
 
     def _between(self, start: float, end: float):
         return self.rows[bisect.bisect_left(self.times, start):bisect.bisect_right(self.times, end)]
 
     def at(self, ts: float) -> tuple[bool, list[float]]:
-        """(the device has packs around ts, each fresh pack's reading nearest ts).
+        """(the device has packs at ts, a reading per pack that must be full).
 
-        A pack whose nearest reading is outside PACK_WINDOW_S is stale and
-        left out; a reading with no SOC counts as not full."""
-        known = bool(self._between(ts - PACK_KNOWN_WINDOW_S, ts + PACK_KNOWN_WINDOW_S))
+        Each pack gives its reading nearest ts within PACK_WINDOW_S. A pack
+        seen in the PACK_EXPECT_S before ts with no reading that close gives
+        -1 (not full), and so does a reading with no SOC. The device has
+        packs when any pack reported in the PACK_MEMORY_S before ts."""
         nearest: dict[str, tuple[float, float]] = {}
         for stamp, sn, soc in self._between(ts - PACK_WINDOW_S, ts + PACK_WINDOW_S):
             gap = abs(stamp - ts)
             if sn not in nearest or gap < nearest[sn][0]:
                 nearest[sn] = (gap, -1.0 if soc is None else soc)
-        return known, [soc for _, soc in nearest.values()]
+        known = False
+        socs: list[float] = []
+        for sn, stamps in self.seen.items():
+            i = bisect.bisect_right(stamps, ts + PACK_WINDOW_S) - 1
+            if i < 0:
+                continue
+            known = known or stamps[i] >= ts - PACK_MEMORY_S
+            if sn in nearest:
+                socs.append(nearest[sn][1])
+            elif stamps[i] >= ts - PACK_EXPECT_S:
+                socs.append(-1.0)       # expected, but no fresh reading
+        return known, socs
 
 
 def _packs_at_least(known: bool, socs: list[float], level: float) -> bool:
@@ -112,17 +148,41 @@ def _packs_at_least(known: bool, socs: list[float], level: float) -> bool:
     return bool(socs) and min(socs) >= level - 1e-9
 
 
+def grid_on_spans(commands: Iterable[tuple[float, str]],
+                  fresh_s: float = GRID_ON_FRESH_S) -> list[tuple[float, float]]:
+    """(start, end) spans in which grid charging was on, from (decided_at,
+    action) rows: executed ON commands and OFF decisions. Each ON keeps it on
+    for `fresh_s` (the next tick repeats it) unless an OFF comes first."""
+    spans: list[tuple[float, float]] = []
+    span_start: float | None = None
+    last_on = 0.0
+    for decided_at, action in sorted(set(commands)):
+        if span_start is not None and decided_at > last_on + fresh_s:
+            spans.append((span_start, last_on + fresh_s))
+            span_start = None
+        if action == "on":
+            span_start = decided_at if span_start is None else span_start
+            last_on = decided_at
+        elif action == "off" and span_start is not None:
+            spans.append((span_start, decided_at))
+            span_start = None
+    if span_start is not None:
+        spans.append((span_start, last_on + fresh_s))
+    return [(float(start), float(end)) for start, end in spans]
+
+
 def full_moments(minutes: Sequence[tuple[float, float | None, float | None]],
                  packs: Iterable[tuple[float, str, float | None]],
                  grid_on: Sequence[tuple[float, float]] = ()) -> list[int]:
     """Minute timestamps at which the battery counts as full, ascending.
 
-    `minutes` are (bucket_ts, main_pct, ac_input_w) rows, `packs` are
-    (ts, pack_sn, soc_pct) rows and `grid_on` the (start, end) spans in
-    which grid charging was switched on. A minute is full when main and
-    every pack that reported within PACK_WINDOW_S read 100%, or when it
-    ends BMS_DONE_S of grid charging in which main and every pack stayed
-    at 99% or more while the charger took under 50 W.
+    `minutes` are (bucket_ts, main_pct, input_w) rows, where input_w is all
+    the unit takes in (grid and sun), `packs` are (ts, pack_sn, soc_pct) rows
+    (with each pack's last reading before the stretch, see _Packs.at) and
+    `grid_on` the (start, end) spans in which grid charging was on. A minute
+    is full when main and every pack read 100%, or when it ends BMS_DONE_S
+    of grid charging in which main and every pack stayed at 99% or more
+    while the unit took under 50 W.
     """
     index = _Packs(packs)
     spans = sorted((float(a), float(b)) for a, b in grid_on)
@@ -136,13 +196,13 @@ def full_moments(minutes: Sequence[tuple[float, float | None, float | None]],
     run_from: float | None = None
     previous: float | None = None
     for row in sorted(minutes, key=lambda r: r[0]):
-        ts, main, ac_w = float(row[0]), _number(row[1]), _number(row[2])
+        ts, main, input_w = float(row[0]), _number(row[1]), _number(row[2])
         if main is None:
             run_from = previous = None
             continue
         known, socs = index.at(ts)
         full = main >= FULL_PCT - 1e-9 and _packs_at_least(known, socs, FULL_PCT)
-        bms = (main >= BMS_DONE_PCT and ac_w is not None and ac_w < BMS_DONE_W
+        bms = (main >= BMS_DONE_PCT and input_w is not None and input_w < BMS_DONE_W
                and charging(ts) and _packs_at_least(known, socs, BMS_DONE_PCT))
         if bms and (run_from is None or previous is None or ts - previous > 60):
             run_from = ts
@@ -211,18 +271,34 @@ def due_info(*, enabled: bool, every_months: int, last_full_ts: float | None,
 
 # ---------- solar first ----------
 def solar_full_ts(forecast_hours: Sequence[dict[str, Any]], now: float,
-                  horizon_s: float = SOLAR_HORIZON_S) -> int | None:
+                  horizon_s: float = SOLAR_HORIZON_S, hold_s: float = 0.0) -> int | None:
     """End of the first forecast interval in which the no-grid forecast reaches
-    100%, within `horizon_s` of now; None when it does not."""
-    for hour in forecast_hours or []:
-        ts, soc = _number(hour.get("ts")), _number(hour.get("predicted_soc"))
-        if ts is None or ts <= now:
-            continue
+    100%, within `horizon_s` of now, and stays there for `hold_s` after it
+    (the sun still has to carry the BMS through its slow last percent, which
+    the forecaster does not model); None when it does not."""
+    points = sorted((ts, soc) for ts, soc in (
+        (_number(hour.get("ts")), _number(hour.get("predicted_soc"))) for hour in forecast_hours or [])
+        if ts is not None and soc is not None and ts > now)
+    for i, (ts, soc) in enumerate(points):
         if ts > now + horizon_s:
             break
-        if soc is not None and soc >= FORECAST_FULL_PCT:
+        if soc < FORECAST_FULL_PCT:
+            continue
+        if hold_s <= 0:
             return int(ts)
+        for later, later_soc in points[i + 1:]:
+            if later_soc < FORECAST_FULL_PCT:
+                break
+            if later >= ts + hold_s:
+                return int(ts)
     return None
+
+
+def sun_missed(sun_wait_ts: float | None, now: float, allowance_h: float) -> bool:
+    """The sun was waited for (`sun_wait_ts`, the first day the forecast said it
+    would fill the battery) and that day passed, top-off allowance included,
+    without a full charge: the grid does it from now on."""
+    return sun_wait_ts is not None and now > sun_wait_ts + max(0.0, allowance_h) * 3600.0
 
 
 # ---------- how long the grid needs ----------
@@ -288,11 +364,114 @@ def grid_start_ts(now: float, sunrise_ts: float | None, estimate_h: float) -> fl
     return max(now, sunrise_ts - estimate_h * 3600.0)
 
 
+def soc_curve(now: float, soc_pct: float, forecast_hours: Sequence[dict[str, Any]] | None):
+    """SOC over time without grid charging: from `soc_pct` now, changing as
+    the no-grid forecast's predicted_soc (interval ends) changes, linear in
+    between and flat after its last hour. Only the forecast's changes are
+    used, so a forecast made from a slightly different SOC still fits."""
+    forecast: list[tuple[float, float]] = []
+    for ts, soc in sorted((ts, soc) for ts, soc in (
+            (_number(hour.get("ts")), _number(hour.get("predicted_soc"))) for hour in forecast_hours or [])
+            if ts is not None and soc is not None and ts > now):
+        if not forecast or ts > forecast[-1][0]:
+            forecast.append((ts, soc))
+    points = [(float(now), float(soc_pct))]
+    if forecast:
+        (t1, s1), (t2, s2) = forecast[0], forecast[1] if len(forecast) > 1 else forecast[0]
+        slope = (s2 - s1) / (t2 - t1) if t2 > t1 else 0.0
+        shift = float(soc_pct) - (s1 - slope * (t1 - now))
+        points += [(ts, max(0.0, min(FULL_PCT, soc + shift))) for ts, soc in forecast]
+    times = [ts for ts, _ in points]
+
+    def at(ts: float) -> float:
+        i = max(0, bisect.bisect_right(times, ts) - 1)
+        if i >= len(points) - 1:
+            return points[-1][1]
+        (t0, s0), (t1, s1) = points[i], points[i + 1]
+        return s0 + (s1 - s0) * (ts - t0) / (t1 - t0)
+
+    return at
+
+
+def planned_start(*, now: float, sunrise_ts: float | None, soc_pct: float,
+                  hours_for, forecast_hours: Sequence[dict[str, Any]] | None = None,
+                  step_s: float = 300.0) -> tuple[float, float | None]:
+    """(start, hours the run needs from that start).
+
+    The latest start from which a run still ends by sunrise, counting from
+    the SOC the battery will have by then: while it waits the home drains
+    it about as fast as the grid would fill it, so each hour of waiting adds
+    about an hour to the run. Now when that start has passed (also when
+    the run needs longer than is left before sunrise). `hours_for(soc)` is
+    hours_needed for that SOC."""
+    here = hours_for(soc_pct)
+    if here is None or sunrise_ts is None or now + here * 3600.0 >= sunrise_ts:
+        return now, here
+    soc_at = soc_curve(now, soc_pct, forecast_hours)
+
+    def ends_in_time(start: float) -> bool:
+        hours = hours_for(soc_at(start))
+        return hours is not None and start + hours * 3600.0 <= sunrise_ts
+
+    best, candidate = now, now
+    while candidate + step_s <= sunrise_ts:
+        candidate += step_s
+        if ends_in_time(candidate):
+            best = candidate
+    low, high = best, min(best + step_s, float(sunrise_ts))
+    for _ in range(12):
+        middle = (low + high) / 2
+        low, high = (middle, high) if ends_in_time(middle) else (low, middle)
+    return low, hours_for(soc_at(low))
+
+
 def run_limit_s(estimate_h: float | None) -> float:
-    """How long a run may last without reaching full: 36 h or 1.5x its estimate."""
+    """How long a run may charge without reaching full: 1.5x its estimate
+    but at least RUN_SPARE_H more than it, and never over 36 h."""
     if estimate_h is None or estimate_h <= 0:
         return MAX_RUN_S
-    return min(MAX_RUN_S, RUN_OVERRUN_FACTOR * estimate_h * 3600.0)
+    return min(MAX_RUN_S, max(RUN_OVERRUN_FACTOR * estimate_h, estimate_h + RUN_SPARE_H) * 3600.0)
+
+
+def run_charging_s(run: dict[str, Any], now: float) -> float:
+    """Seconds a run has been charging: since it started, less time on hold."""
+    held = _number(run.get("held_s")) or 0.0
+    since = _number(run.get("held_since"))
+    if since is not None:
+        held += max(0.0, now - since)
+    return now - float(run["started_ts"]) - held
+
+
+def with_hold(run: dict[str, Any], now: float, hold: bool) -> dict[str, Any]:
+    """The run with a hold's start or end recorded (unchanged otherwise)."""
+    since = _number(run.get("held_since"))
+    if hold and since is None:
+        return {**run, "held_since": now}
+    if not hold and since is not None:
+        return {**run, "held_s": (_number(run.get("held_s")) or 0.0) + max(0.0, now - since),
+                "held_since": None}
+    return run
+
+
+def reached_full(run: dict[str, Any] | None, last_full_ts: float | None) -> bool:
+    """The run's battery has been full since it started."""
+    return run is not None and last_full_ts is not None and last_full_ts >= float(run["started_ts"])
+
+
+def no_grid_hold_ends_ts(due_since: float | None, now: float, every_months: int, hold_days: float,
+                         tz: tzinfo) -> float | None:
+    """When the car hold of the current due period ends where no grid run can
+    happen: `hold_days` after the period began. A period lasts
+    `every_months`; one that passes without a full charge starts the next."""
+    if due_since is None:
+        return None
+    start = float(due_since)
+    for _ in range(1200):
+        following = add_months(start, every_months, tz)
+        if following > now or following <= start:
+            break
+        start = following
+    return start + max(0.0, float(hold_days)) * 86400.0
 
 
 # ---------- the decision ----------
@@ -316,13 +495,37 @@ def _hours_text(hours: float) -> str:
     return f"{hours:.0f} h" if hours >= 10 else f"{hours:.1f} h"
 
 
+def _base(info: dict[str, Any], failed_ts: float | None) -> dict[str, Any]:
+    return {
+        **{key: info[key] for key in ("enabled", "every_months", "last_full_ts", "due_ts", "due")},
+        "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
+        "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
+        "stopping": False, "car_released": False,
+    }
+
+
+NO_GRID_REASON = "full charge due: grid charging is not on, so it waits for the sun"
+CAR_RELEASED_REASON = "full charge due: grid charging is off, so the car is charging again"
+
+
+def _no_grid(out: dict[str, Any], now: float, car_hold_ends_ts: float | None,
+             reason: str = NO_GRID_REASON) -> dict[str, Any]:
+    """Due with no grid run possible: wait for the sun, holding the car only
+    until `car_hold_ends_ts`."""
+    released = car_hold_ends_ts is not None and now >= car_hold_ends_ts
+    out.update(state="waiting_for_sun", car_released=released,
+               reason=CAR_RELEASED_REASON if released else reason)
+    return out
+
+
 def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
            last_full_ts: float | None, failed_ts: float | None,
            run: dict[str, Any] | None, soc_pct: float | None, capacity_wh: float | None,
            stored_w: float, allowance_h: float, sunrise_ts: float | None,
            solar_ts: int | None, ceiling_pct: float | None, grid_available: bool,
            planner_on: bool = False, pause_until: float | None = None,
-           hold: bool = False) -> dict[str, Any]:
+           hold: bool = False, forecast_hours: Sequence[dict[str, Any]] | None = None,
+           sun_was_missed: bool = False, car_hold_ends_ts: float | None = None) -> dict[str, Any]:
     """What the full charge needs now.
 
     Returns the status shown everywhere (`state` is one of STATES) plus:
@@ -330,24 +533,31 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
               "off" when it stops or pauses a run, None to leave the plug
               to the normal planner.
       run:    the run in progress after this decision (None when there is none).
-      event:  "started" or "failed" when this decision starts or gives up a run.
+      event:  "started", "failed" or "completed" when this decision starts a
+              run, gives it up, or switches the plug off at full. A completed
+              run stays (`stopping`, the car still held) until the caller has
+              the OFF confirmed and clears it.
 
     `planner_on` (the planner is charging or wants to) starts a due grid run
     at once, so two charges never sit minutes apart; `pause_until` (an hour
     after the plug was last switched off) holds a new start back so no pause
     is shorter than an hour. `hold` (laundry or manual) pauses a run without
-    ending it.
+    ending it, and its time does not count toward the safety bound.
+    `forecast_hours` (the no-grid forecast) gives the SOC the battery will
+    have when a scheduled run starts. `sun_was_missed`: the sun was waited
+    for once this due period and did not finish it. `grid_available` is
+    False when no grid run can happen (grid charging off, test mode, no
+    plug); the car is then held only until `car_hold_ends_ts`.
     """
     info = due_info(enabled=enabled, every_months=every_months, last_full_ts=last_full_ts,
                     failed_ts=failed_ts, now=now, tz=tz)
-    out: dict[str, Any] = {
-        **{key: info[key] for key in ("enabled", "every_months", "last_full_ts", "due_ts", "due")},
-        "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
-        "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
-        "action": None, "run": None, "event": None,
-    }
+    out = {**_base(info, failed_ts), "action": None, "run": None, "event": None}
     if not enabled:
         out["reason"] = "full charge off"
+        return out
+    if run is not None and reached_full(run, last_full_ts):
+        out.update(action="off", run=run, event="completed", stopping=True,
+                   reason="full charge done: the battery reached 100%, so grid charging stops here")
         return out
     if info["retry_ts"] is not None:
         out.update(state="could_not_finish",
@@ -357,14 +567,16 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
         out["reason"] = f"full charge next due {_date(info['due_ts'], tz)}"
         return out
     if run is not None:
+        run = with_hold(run, now, hold)
         started = float(run["started_ts"])
         estimate = _number(run.get("estimate_h"))
+        charged_s = run_charging_s(run, now)
         out.update(starts_ts=started, estimate_h=estimate)
-        if now - started >= run_limit_s(estimate):
+        if charged_s >= run_limit_s(estimate):
             out.update(state="could_not_finish", due=False, action="off", event="failed",
                        failed_ts=now, due_ts=now + RETRY_AFTER_S,
                        reason=(f"full charge stopped: could not reach 100% in "
-                               f"{_hours_text((now - started) / 3600)}; trying again on "
+                               f"{_hours_text(charged_s / 3600)} of charging; trying again on "
                                f"{_date(now + RETRY_AFTER_S, tz)}"))
             return out
         out.update(state="charging", run=run)
@@ -375,58 +587,71 @@ def decide(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
                 "full charge: charging to 100% to balance the packs, one run until the battery is full"
                 + (f" (started {_clock(started, tz)}, about {_hours_text(estimate)})" if estimate else "")))
         return out
-    if ceiling_pct is not None and ceiling_pct < FULL_PCT - 0.5:
-        out.update(state="could_not_finish", reason=(
-            f"full charge cannot reach 100%: the battery has been topping out at {ceiling_pct:.0f}% "
-            "(learned charge ceiling), so it is not started"))
-        return out
-    if solar_ts is not None:
+    # A learned ceiling below 100% is what an imbalance teaches the
+    # forecaster: the sun is not trusted to finish, the grid does it.
+    low_ceiling = ceiling_pct is not None and ceiling_pct < FULL_PCT - 0.5
+    if solar_ts is not None and not low_ceiling and not sun_was_missed:
         out.update(state="waiting_for_sun", sun_ts=solar_ts,
                    reason=f"full charge due: waiting for the sun on {_day(solar_ts, tz)}")
+        if not grid_available:
+            out["car_released"] = car_hold_ends_ts is not None and now >= car_hold_ends_ts
+            if out["car_released"]:
+                out["reason"] = CAR_RELEASED_REASON
         return out
     if not grid_available or soc_pct is None or not capacity_wh:
-        out.update(state="waiting_for_sun",
-                   reason="full charge due: grid charging is not on, so it waits for the sun")
-        return out
-    estimate = hours_needed(soc_pct, capacity_wh, stored_w, allowance_h)
-    if estimate is None:
+        return _no_grid(out, now, car_hold_ends_ts)
+
+    def hours_for(soc: float) -> float | None:
+        return hours_needed(soc, capacity_wh, stored_w, allowance_h)
+
+    if hours_for(soc_pct) is None:
         out.update(state="could_not_finish",
                    reason="full charge cannot reach 100%: the grid charge does not exceed what the home uses")
         return out
-    estimate = round(estimate, 2)
-    start = now if planner_on else grid_start_ts(now, sunrise_ts, estimate)
-    if not planner_on and pause_until is not None:
-        start = max(start, pause_until)
+    if planner_on:
+        start, estimate = now, hours_for(soc_pct)
+    else:
+        start, estimate = planned_start(now=now, sunrise_ts=sunrise_ts, soc_pct=soc_pct,
+                                        hours_for=hours_for, forecast_hours=forecast_hours)
+        if pause_until is not None and pause_until > start:
+            start = pause_until
+            estimate = hours_for(soc_curve(now, soc_pct, forecast_hours)(start))
+    estimate = round(float(estimate if estimate is not None else hours_for(soc_pct)), 2)
+    why = (f"; the battery has been topping out at {ceiling_pct:.0f}%, so the grid does it"
+           if low_ceiling and solar_ts is not None else "")
     out["estimate_h"] = estimate
     if start <= now and not hold:
         new_run = {"started_ts": now, "estimate_h": estimate, "start_soc_pct": soc_pct}
         out.update(state="charging", starts_ts=now, action="on", run=new_run, event="started",
                    reason=(f"full charge: charging to 100% to balance the packs, one run until the "
-                           f"battery is full (about {_hours_text(estimate)})"))
+                           f"battery is full (about {_hours_text(estimate)}){why}"))
         return out
     out.update(state="scheduled", starts_ts=max(start, now), reason=(
         f"full charge due: charging to 100% from {_clock(max(start, now), tz)}, "
-        f"about {_hours_text(estimate)}" + ("; waiting for the hold to end" if start <= now else "")))
+        f"about {_hours_text(estimate)}" + ("; waiting for the hold to end" if start <= now else "") + why))
     return out
 
 
 def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
              last_full_ts: float | None, failed_ts: float | None, run: dict[str, Any] | None,
-             planned: dict[str, Any] | None, grid_available: bool) -> dict[str, Any]:
+             planned: dict[str, Any] | None, grid_available: bool,
+             car_hold_ends_ts: float | None = None) -> dict[str, Any]:
     """The status without a forecast: for the car hold, the pages and alerts.
 
-    `planned` is the latest `decide` result for this device; it supplies the
-    state of a due full charge (waiting for the sun, scheduled, not possible)
-    while it is current, i.e. made while the same due date applied."""
+    `planned` is the latest `decide` result for this device (with
+    `planned_at`); it supplies the state of a due full charge (waiting for
+    the sun, scheduled, not possible) while it is current: made in the last
+    PLAN_FRESH_S while the same due date applied."""
     info = due_info(enabled=enabled, every_months=every_months, last_full_ts=last_full_ts,
                     failed_ts=failed_ts, now=now, tz=tz)
-    out: dict[str, Any] = {
-        **{key: info[key] for key in ("enabled", "every_months", "last_full_ts", "due_ts", "due")},
-        "state": "idle", "starts_ts": None, "estimate_h": None, "reason": "",
-        "sun_ts": None, "failed_ts": failed_ts if info["retry_ts"] else None,
-    }
+    out = _base(info, failed_ts)
+    fresh = bool(planned and planned.get("due") and planned.get("due_ts") == info["due_ts"]
+                 and 0 <= now - (_number(planned.get("planned_at")) or -math.inf) <= PLAN_FRESH_S)
     if not enabled:
         out["reason"] = "full charge off"
+    elif run is not None and reached_full(run, last_full_ts):
+        # Full, and the plug is being switched off: the car waits for that.
+        out.update(stopping=True, reason="full charge done: the battery reached 100%")
     elif info["retry_ts"] is not None:
         out.update(state="could_not_finish",
                    reason=f"full charge could not reach 100%; trying again on {_date(info['retry_ts'], tz)}")
@@ -436,30 +661,35 @@ def standing(*, now: float, tz: tzinfo, enabled: bool, every_months: int,
         estimate = _number(run.get("estimate_h"))
         out.update(state="charging", starts_ts=float(run["started_ts"]), estimate_h=estimate,
                    reason="full charge: charging to 100% to balance the packs")
-    elif (planned and planned.get("due") and planned.get("due_ts") == info["due_ts"]
-          and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish")
-          + (("charging",) if grid_available else ())):
-        # "charging" without a run kept here is test mode's run, which is not
-        # stored; with grid charging switched off there is none to show.
+    elif not grid_available:
+        sun = planned.get("sun_ts") if fresh and planned.get("state") == "waiting_for_sun" else None
+        if sun:
+            out.update(sun_ts=sun)
+        _no_grid(out, now, car_hold_ends_ts,
+                 f"full charge due: waiting for the sun on {_day(sun, tz)}" if sun else NO_GRID_REASON)
+    elif fresh and planned.get("state") in ("waiting_for_sun", "scheduled", "could_not_finish"):
         out.update({key: planned.get(key) for key in ("state", "starts_ts", "estimate_h", "reason", "sun_ts")})
-    elif grid_available:
-        out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
     else:
-        out.update(state="waiting_for_sun",
-                   reason="full charge due: grid charging is not on, so it waits for the sun")
+        out.update(state="scheduled", reason="full charge due: the start time is worked out at the next plan check")
     return out
 
 
 def holds_car(status: dict[str, Any] | None) -> bool:
-    """Car charging from excess solar waits while a full charge is due or running."""
-    return bool(status and status.get("enabled") and status.get("due")
+    """Car charging from excess solar waits while a full charge is due or
+    running, and until the plug is off after it (`stopping`); not once a
+    due period without a grid run has used its days (`car_released`)."""
+    if not status:
+        return False
+    if status.get("stopping"):
+        return True
+    return bool(status.get("enabled") and status.get("due") and not status.get("car_released")
                 and status.get("state") in ("waiting_for_sun", "scheduled", "charging"))
 
 
 def public(status: dict[str, Any]) -> dict[str, Any]:
     """The fields the pages and the API show."""
     keys = ("enabled", "every_months", "last_full_ts", "due_ts", "due", "state", "starts_ts",
-            "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts")
+            "estimate_h", "reason", "sun_ts", "failed_ts", "completed_ts", "car_released")
     return {key: status.get(key) for key in keys}
 
 
@@ -496,6 +726,7 @@ def _normal(entry: Any) -> dict[str, Any]:
         "ended_ts": _number(entry.get("ended_ts")),
         "completed_ts": _number(entry.get("completed_ts")),
         "due_since": _number(entry.get("due_since")),
+        "sun_wait_ts": _number(entry.get("sun_wait_ts")),
     }
 
 
@@ -513,18 +744,20 @@ def update_state(device_sn: str, changes: dict[str, Any], *,
     """Change some fields of a device's entry in one locked read-modify-write,
     so the planner tick and the pages never undo each other's changes.
 
-    With `clear_run_started`, "run": None only clears the run that started
-    then; a run started meanwhile is kept. Returns the entry as stored."""
+    With `clear_run_started`, a change to "run" (clearing it, or recording a
+    hold in it) only applies to the run that started then; a run started
+    meanwhile, or none, is kept. Returns the entry as stored."""
     path = _state_file()
     with _lock:
         data = _read_all()
         entry = _normal(data.get(device_sn))
         changes = dict(changes)
-        if clear_run_started is not None and changes.get("run", 0) is None:
+        if clear_run_started is not None and "run" in changes:
             current = entry["run"]
-            if current is not None and current.get("started_ts") != clear_run_started:
-                changes.pop("run")
-                changes.pop("ended_ts", None)
+            if current is None or current.get("started_ts") != clear_run_started:
+                if current is not None or changes["run"] is not None:
+                    changes.pop("run")
+                    changes.pop("ended_ts", None)
         entry.update(changes)
         data[device_sn] = entry
         try:

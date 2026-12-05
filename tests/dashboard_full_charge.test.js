@@ -79,9 +79,15 @@ test('the line under the form: a run that could not finish', () => {
   const failed = { ...base, state: 'could_not_finish', failed_ts: at('2026-12-04T09:00:00-08:00'),
     due_ts: at('2026-12-11T09:00:00-08:00') };
   assert.equal(line(failed, PST), 'Full charge stopped: could not reach 100%. Trying again on Dec 11.');
-  const ceiling = { ...base, due: true, state: 'could_not_finish',
-    reason: 'full charge cannot reach 100%: the battery has been topping out at 92% (learned charge ceiling), so it is not started' };
-  assert.equal(line(ceiling, PST), 'Full charge cannot reach 100%: the battery has been topping out at 92% (learned charge ceiling), so it is not started.');
+  const weak = { ...base, due: true, state: 'could_not_finish',
+    reason: 'full charge cannot reach 100%: the grid charge does not exceed what the home uses' };
+  assert.equal(line(weak, PST), 'Full charge cannot reach 100%: the grid charge does not exceed what the home uses.');
+});
+
+test('the line under the form: no grid run, and the week of holding the car is over', () => {
+  const released = { ...base, due: true, state: 'waiting_for_sun', car_released: true };
+  assert.equal(line(released, PST), 'Full charge due: grid charging is off, so the car is charging again.');
+  assert.equal(line({ ...released, car_released: false }, PST), 'Due now: waiting for the sun, as grid charging is not on.');
 });
 
 test('the line sits under the form next to the measured charging power', () => {
@@ -98,6 +104,8 @@ test('the excess-solar status line names a full charge that holds the car off', 
   assert.equal(hold({ ...base, due: false }), '');
   assert.equal(hold({ ...base, due: true, enabled: false, state: 'charging' }), '');
   assert.equal(hold({ ...base, due: true, state: 'could_not_finish' }), '');
+  assert.equal(hold({ ...base, due: true, state: 'waiting_for_sun', car_released: true }),
+    'Full charge due: grid charging is off, so the car is charging again.');
   assert.equal(hold(null), '');
 });
 

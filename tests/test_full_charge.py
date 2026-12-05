@@ -41,12 +41,30 @@ def test_main_and_every_pack_at_100_is_full_from_the_first_minute():
     assert found == [T0 + 600 + i * 60 for i in range(5)]
 
 
-def test_a_pack_reading_outside_the_window_is_stale_and_left_out():
+def test_a_pack_seen_in_the_last_day_needs_a_fresh_reading():
     # PACK-4 last spoke 40 minutes earlier (at 85%); the four that reported
-    # around the moment all read 100.
+    # around the moment all read 100: nothing says PACK-4 is full.
     rows = minutes(T0, 1)
     packs = pack_rows(T0 - 2400, [85] * 5) + pack_rows(T0 + 60, [100] * 4, PACKS[:4])
+    assert fc.full_moments(rows, packs) == []
+
+
+def test_a_pack_last_seen_over_a_day_ago_is_left_out():
+    rows = minutes(T0, 1)
+    packs = pack_rows(T0 - 25 * 3600, [85] * 5) + pack_rows(T0 + 60, [100] * 4, PACKS[:4])
     assert fc.full_moments(rows, packs) == [T0]
+
+
+def test_a_gap_in_pack_data_never_leaves_main_alone_full():
+    # 2026-12-03: main at 100 (99 there), the packs at 78-89; then pack data
+    # stops for hours. Main alone must not become "full" an hour later.
+    rows = minutes(T0, 180)
+    packs = pack_rows(T0, [78, 89, 99, 85, 80]) + pack_rows(T0 + 900, [78, 89, 99, 85, 80])
+    assert fc.full_moments(rows, packs) == []
+    # Days later, still no pack data: the device had packs this week.
+    assert fc.full_moments(minutes(T0 + 6 * 86400, 3), packs) == []
+    # A week and more without a word from any pack: main alone decides.
+    assert fc.full_moments(minutes(T0 + 8 * 86400, 2), packs) == [T0 + 8 * 86400, T0 + 8 * 86400 + 60]
 
 
 def test_an_old_100_does_not_cover_a_fresh_lower_reading():
@@ -95,6 +113,27 @@ def test_bms_finished_needs_every_condition(kwargs):
         assert found and found[0] == T0 + (10 + 20) * 60    # 20 minutes counted from after the gap
     else:
         assert found == []
+
+
+def test_grid_charging_is_on_only_while_the_planner_keeps_commanding_it():
+    # ON every five minutes for an hour, then nothing (the ticks stopped, or
+    # the laundry interlock switched the plug off without a decision row).
+    commands = [(T0 + i * 300, "on") for i in range(13)]
+    assert fc.grid_on_spans(commands) == [(T0, T0 + 3600 + fc.GRID_ON_FRESH_S)]
+    # An OFF decision ends it at once, executed or not; a later ON starts anew.
+    commands += [(T0 + 3900, "off"), (T0 + 4200, "off"), (T0 + 7200, "on")]
+    assert fc.grid_on_spans(commands) == [(T0, T0 + 3900), (T0 + 7200, T0 + 7200 + fc.GRID_ON_FRESH_S)]
+    assert fc.grid_on_spans([(T0, "on"), (T0 + 120, "off")]) == [(T0, T0 + 120)]
+    assert fc.grid_on_spans([(T0, "off")]) == []
+
+
+def test_bms_finished_does_not_fire_once_the_plug_stopped_being_commanded_on():
+    rows = [(T0 + i * 60, 99, 0) for i in range(40)]
+    packs = [r for i in range(0, 45, 5) for r in pack_rows(T0 + i * 60, [99] * 5)]
+    spans = fc.grid_on_spans([(T0 - 300, "on")])          # one ON, then silence
+    assert fc.full_moments(rows, packs, spans) == []
+    spans = fc.grid_on_spans([(T0 + i * 300 - 300, "on") for i in range(9)])
+    assert fc.full_moments(rows, packs, spans)[0] == T0 + 19 * 60
 
 
 def test_full_moments_group_into_full_charges():
@@ -185,9 +224,10 @@ def test_a_run_longer_than_the_night_starts_now_and_carries_past_sunrise():
     assert start == now and start + 20 * 3600 > SUNRISE
 
 
-def test_run_limit_is_one_and_a_half_estimates_capped_at_36_hours():
-    assert fc.run_limit_s(4) == 6 * 3600
-    assert fc.run_limit_s(30) == 36 * 3600
+def test_run_limit_is_one_and_a_half_estimates_with_room_for_the_top_capped_at_36_hours():
+    assert fc.run_limit_s(20.0) == 30 * 3600                  # 1.5x
+    assert fc.run_limit_s(3.4) == pytest.approx((3.4 + 8) * 3600)   # from 97%: 6 h tops fit
+    assert fc.run_limit_s(30.0) == 36 * 3600
     assert fc.run_limit_s(None) == 36 * 3600
 
 
@@ -238,6 +278,26 @@ def test_solar_first_waits_for_the_sun_when_the_forecast_gets_there():
     assert fc.holds_car(out)
 
 
+def test_solar_first_wants_the_forecast_to_stay_full_long_enough_for_the_top():
+    # The forecaster climbs straight to 100%; the BMS takes hours more. A day
+    # whose forecast touches 100 for an hour before sunset is not enough.
+    now = EVENING
+    touch = [{"ts": now + h * 3600, "predicted_soc": 100.0 if h == 18 else 90.0} for h in range(1, 37)]
+    assert fc.solar_full_ts(touch, now) == now + 18 * 3600
+    assert fc.solar_full_ts(touch, now, hold_s=3 * 3600) is None
+    held = [{"ts": now + h * 3600, "predicted_soc": 100.0 if 17 <= h <= 20 else 90.0} for h in range(1, 37)]
+    assert fc.solar_full_ts(held, now, hold_s=3 * 3600) == now + 17 * 3600
+
+
+def test_after_one_missed_sun_day_the_grid_does_it():
+    sun = at("2026-12-05T13:00:00-08:00")
+    assert not fc.sun_missed(None, sun + 86400, 3.0)
+    assert not fc.sun_missed(sun, sun + 3 * 3600, 3.0)
+    assert fc.sun_missed(sun, sun + 3 * 3600 + 1, 3.0)
+    out = decide(solar_ts=sun + 86400, sun_was_missed=True)
+    assert out["state"] == "scheduled" and out["sun_ts"] is None
+
+
 def test_solar_full_ts_looks_36_hours_ahead():
     now = EVENING
     hours = [{"ts": now + h * 3600, "predicted_soc": 60 + h} for h in range(1, 50)]
@@ -255,6 +315,35 @@ def test_grid_run_is_scheduled_to_end_at_sunrise():
     assert out["starts_ts"] == pytest.approx(SUNRISE - out["estimate_h"] * 3600)
     assert out["reason"].startswith("full charge due: charging to 100% from ")
     assert fc.holds_car(out)
+
+
+def test_the_start_counts_the_drain_while_it_waits():
+    # Waiting, the home drains about 860 W, as fast as charging stores
+    # (811 W): each hour of waiting adds about an hour to the run. The
+    # start is where the run from the SOC then ends at sunrise.
+    drain = 860 / 30240 * 100
+    hours = [{"ts": EVENING + h * 3600, "predicted_soc": 85 - drain * h} for h in range(1, 20)]
+    out = decide(forecast_hours=hours)
+    naive = decide()
+    assert out["state"] == "scheduled" and out["starts_ts"] < naive["starts_ts"] - 3600
+    soc_then = 85 - drain * (out["starts_ts"] - EVENING) / 3600
+    needed = (100 - soc_then) / 100 * 30240 / 811 + 3
+    assert out["estimate_h"] == pytest.approx(needed, abs=0.01)
+    assert out["starts_ts"] + needed * 3600 == pytest.approx(SUNRISE, abs=60)
+    # When that start comes, the run it then works out still ends at sunrise.
+    later = decide(now=out["starts_ts"] + 1, soc_pct=soc_then,
+                   forecast_hours=[h for h in hours if h["ts"] > out["starts_ts"]])
+    assert later["action"] == "on" and later["estimate_h"] == pytest.approx(needed, abs=0.05)
+
+
+def test_planned_start_is_now_once_the_run_no_longer_fits():
+    def hours_for(soc):
+        return (100 - soc) / 100 * 30240 / 811 + 3
+
+    start, needed = fc.planned_start(now=EVENING, sunrise_ts=EVENING + 3600, soc_pct=85, hours_for=hours_for)
+    assert start == EVENING and needed == pytest.approx(hours_for(85))
+    start, needed = fc.planned_start(now=EVENING, sunrise_ts=None, soc_pct=85, hours_for=hours_for)
+    assert start == EVENING
 
 
 def test_grid_run_starts_now_and_records_the_run_when_the_start_has_come():
@@ -287,12 +376,36 @@ def test_a_running_charge_stays_one_run_whatever_else_happens():
 def test_a_hold_pauses_the_run_without_ending_it():
     run = {"started_ts": EVENING - 3600, "estimate_h": 8.0}
     out = decide(run=run, hold=True)
-    assert out["state"] == "charging" and out["action"] == "off" and out["run"] is run
+    assert out["state"] == "charging" and out["action"] == "off"
+    assert out["run"] == {**run, "held_since": EVENING}
     assert decide(run=run)["action"] == "on"
 
 
+def test_time_on_hold_does_not_count_toward_the_safety_bound():
+    # 37 h since the start, 3 h of it on a laundry or manual hold: 34 h of
+    # charging, under the 36 h bound.
+    run = {"started_ts": EVENING - 37 * 3600, "estimate_h": 30.0, "held_s": 3 * 3600.0}
+    assert decide(run=run)["action"] == "on"
+    assert decide(run={**run, "held_s": 0.0})["event"] == "failed"
+    # A hold in progress counts too, and ending it books its time.
+    on_hold = {"started_ts": EVENING - 37 * 3600, "estimate_h": 30.0, "held_since": EVENING - 2 * 3600,
+               "held_s": 3600.0}
+    out = decide(run=on_hold, hold=True)
+    assert out["action"] == "off" and out["event"] is None and out["run"] == on_hold
+    resumed = decide(run=on_hold)
+    assert resumed["action"] == "on" and resumed["run"]["held_s"] == 3 * 3600.0
+    assert resumed["run"]["held_since"] is None
+
+
+def test_a_new_run_does_not_start_during_a_hold():
+    out = decide(now=SUNRISE - 3600, hold=True)
+    assert out["state"] == "scheduled" and out["action"] is None and out["run"] is None
+    assert out["reason"].endswith("waiting for the hold to end")
+
+
 @pytest.mark.parametrize(("elapsed_h", "estimate_h", "stops"), [
-    (11.9, 8.0, False), (12.0, 8.0, True),      # 1.5x the estimate
+    (23.9, 16.0, False), (24.0, 16.0, True),    # 1.5x the estimate
+    (11.3, 3.4, False), (11.4, 3.4, True),      # at least 8 h more than it
     (35.9, 30.0, False), (36.0, 30.0, True),    # 36 hours
 ])
 def test_safety_bound_stops_a_run_that_cannot_reach_full(elapsed_h, estimate_h, stops):
@@ -316,12 +429,14 @@ def test_after_a_failure_it_waits_then_tries_again():
     assert again["state"] == "charging" and again["action"] == "on"
 
 
-def test_a_learned_ceiling_below_100_means_it_is_not_started():
+def test_a_learned_ceiling_below_100_sends_it_to_the_grid():
+    # An imbalance is what teaches the forecaster a low ceiling; balancing
+    # is the cure, so the grid run goes ahead and the sun is not waited for.
     out = decide(ceiling_pct=92.0, now=SUNRISE - 600)
-    assert out["state"] == "could_not_finish" and out["action"] is None and out["run"] is None
-    assert "92%" in out["reason"]
-    assert not fc.holds_car(out)
-    assert decide(ceiling_pct=None, now=SUNRISE - 600)["action"] == "on"
+    assert out["state"] == "charging" and out["action"] == "on" and out["event"] == "started"
+    sunny = decide(ceiling_pct=78.0, solar_ts=at("2026-12-05T13:00:00-08:00"))
+    assert sunny["state"] == "scheduled" and sunny["sun_ts"] is None
+    assert "topping out at 78%" in sunny["reason"] and fc.holds_car(sunny)
 
 
 def test_without_grid_charging_only_the_sun_can_do_it():
@@ -329,8 +444,50 @@ def test_without_grid_charging_only_the_sun_can_do_it():
     assert out["state"] == "waiting_for_sun" and out["action"] is None and fc.holds_car(out)
 
 
+def test_without_a_grid_run_the_car_is_held_for_a_week_of_each_due_period():
+    due_since = EVENING - 2 * 86400
+    ends = fc.no_grid_hold_ends_ts(due_since, EVENING, 1, 7, LA)
+    assert ends == due_since + 7 * 86400
+    held = decide(grid_available=False, car_hold_ends_ts=ends)
+    assert fc.holds_car(held) and held["car_released"] is False
+    released = decide(grid_available=False, car_hold_ends_ts=ends, now=ends)
+    assert released["car_released"] is True and not fc.holds_car(released)
+    assert released["reason"] == "full charge due: grid charging is off, so the car is charging again"
+    sun = decide(grid_available=False, car_hold_ends_ts=ends, now=ends,
+                 solar_ts=at("2026-12-12T13:00:00-08:00"))
+    assert not fc.holds_car(sun)
+    # The next due period (a month on, still not full) holds it again.
+    next_period = fc.add_months(due_since, 1, LA)
+    assert fc.no_grid_hold_ends_ts(due_since, next_period + 60, 1, 7, LA) == next_period + 7 * 86400
+    assert fc.no_grid_hold_ends_ts(None, EVENING, 1, 7, LA) is None
+
+
+def test_a_run_that_reached_full_switches_off_and_holds_the_car_until_the_plug_is_off():
+    run = {"started_ts": EVENING - 10 * 3600, "estimate_h": 12.0}
+    out = decide(run=run, last_full_ts=EVENING - 60)
+    assert out["action"] == "off" and out["event"] == "completed" and out["run"] is run
+    assert out["stopping"] is True and out["due"] is False and fc.holds_car(out)
+    status = fc.standing(now=EVENING, tz=LA, enabled=True, every_months=1, last_full_ts=EVENING - 60,
+                         failed_ts=None, run=run, planned=None, grid_available=True)
+    assert status["state"] == "idle" and status["stopping"] is True and fc.holds_car(status)
+    cleared = fc.standing(now=EVENING, tz=LA, enabled=True, every_months=1, last_full_ts=EVENING - 60,
+                          failed_ts=None, run=None, planned=None, grid_available=True)
+    assert not fc.holds_car(cleared)
+
+
+def test_standing_ignores_a_plan_that_is_no_longer_current():
+    planned = {**decide(), "planned_at": EVENING}
+    kwargs = {"tz": LA, "enabled": True, "every_months": 1, "last_full_ts": LAST_FULL,
+              "failed_ts": None, "run": None, "grid_available": True}
+    fresh = fc.standing(now=EVENING + 600, planned=planned, **kwargs)
+    assert fresh["starts_ts"] == planned["starts_ts"]
+    stale = fc.standing(now=EVENING + fc.PLAN_FRESH_S + 1, planned=planned, **kwargs)
+    assert stale["state"] == "scheduled" and stale["starts_ts"] is None
+    assert stale["reason"] == "full charge due: the start time is worked out at the next plan check"
+
+
 def test_standing_reuses_the_planned_state_for_the_same_due_date():
-    planned = decide(solar_ts=at("2026-12-05T13:00:00-08:00"))
+    planned = {**decide(solar_ts=at("2026-12-05T13:00:00-08:00")), "planned_at": EVENING}
     kwargs = {"now": EVENING + 60, "tz": LA, "enabled": True, "every_months": 1,
               "last_full_ts": LAST_FULL, "failed_ts": None, "run": None, "grid_available": True}
     assert fc.standing(**kwargs, planned=planned)["state"] == "waiting_for_sun"
@@ -349,6 +506,16 @@ def test_state_file_round_trip(isolated_data):
     assert fc.load_state("OTHER")["run"] is None
     (isolated_data / "full_charge_state.json").write_text("not json")
     assert fc.load_state("MAIN")["run"] is None
+
+
+def test_a_hold_recorded_in_a_run_only_applies_to_that_run(isolated_data):
+    fc.update_state("MAIN", {"run": {"started_ts": 20.0, "estimate_h": 5}})
+    kept = fc.update_state("MAIN", {"run": {"started_ts": 10.0, "estimate_h": 5, "held_since": 30.0}},
+                           clear_run_started=10.0)
+    assert kept["run"] == {"started_ts": 20.0, "estimate_h": 5}
+    fc.update_state("MAIN", {"run": None})
+    assert fc.update_state("MAIN", {"run": {"started_ts": 20.0, "held_since": 30.0}},
+                           clear_run_started=20.0)["run"] is None
 
 
 def test_state_updates_do_not_undo_a_run_started_meanwhile(isolated_data):
