@@ -42,6 +42,7 @@ import advisor_routes
 import alerts
 import api_auth
 import apns
+import app_update
 import auth
 import automation
 import backoff as _backoff
@@ -83,6 +84,8 @@ from kasa_devices import KasaRegistry
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("jackery-monitor")
+# An install link's path carries its token: never in the access log.
+logging.getLogger("uvicorn.access").addFilter(app_update.RedactLinkTokens())
 
 # ---------- config ----------
 WEB_DIR = Path(__file__).parent / "web"
@@ -4498,6 +4501,9 @@ async def lifespan(app: FastAPI):
         ),
     )
     state.alerts_task = asyncio.create_task(alerts_loop())
+    # "Update available" for the iPhone app, once per build to each phone
+    # that is behind (app_update.py).
+    state.update_notices_task = asyncio.create_task(app_update.Notices().run())
     yield
     for task in lg_tasks:
         task.cancel()
@@ -4516,6 +4522,8 @@ async def lifespan(app: FastAPI):
         state.backup_task.cancel()
     if getattr(state, "alerts_task", None):
         state.alerts_task.cancel()
+    if getattr(state, "update_notices_task", None):
+        state.update_notices_task.cancel()
     try:
         await state.client.disconnect()
     except Exception:
@@ -4524,6 +4532,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Jackery 5000 Plus Monitor", lifespan=lifespan)
 app.include_router(lg_thinq_routes.router)
+# The iPhone app updates itself: the update check, install links and their
+# three public routes (app_update.py). In memory: a restart forgets links.
+app.state.update_links = app_update.Links(clock=time.time)
+app.include_router(app_update.router(app.state.update_links))
 
 
 @app.middleware("http")
@@ -4545,7 +4557,9 @@ api_auth.install(
     # Pre-auth restore: lets a fresh install pull data from backup
     # before creating an admin account. The endpoint itself verifies
     # auth.has_user() == False — see _require_no_user().
-    extra_public_prefixes=("/api/backup/setup_restore/",),
+    # An install link's page, manifest and IPA (/api/app/update/<token>/…):
+    # iOS's installer sends no cookie; the token is the credential.
+    extra_public_prefixes=("/api/backup/setup_restore/", app_update.UPDATE_LINKS),
 )
 
 # Advisor routes + daily loop. The helpers tuple injects the three

@@ -869,6 +869,30 @@ def test_app_token_opens_only_the_app_api(client, app):
         assert fresh.get("/api/app/summary", headers=bearer).status_code == 401
 
 
+def test_the_app_updater_is_wired(client, app):
+    """app_update.py's routes: the check needs a sign-in (the session or the
+    app's token), an install link's routes are public (the token in the
+    path is the credential), the dashboard's link route is not under
+    /api/app/, the access log never shows a link's token, and the
+    "Update available" notices run beside the alerts."""
+    import logging
+
+    import app_update
+    token = client.post("/api/app/token", json={"install_id": "install-0001"}).json()["token"]
+    bearer = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/app/update?build=7").status_code == 200
+    with TestClient(app.app, follow_redirects=False) as fresh:               # no session cookie
+        assert fresh.get("/api/app/update?build=7").status_code == 401
+        assert fresh.get("/api/app/update?build=7", headers=bearer).json()["problem"] == "no_build"
+        r = fresh.get("/api/app/update/" + "A" * 62 + "/manifest.plist")
+        assert (r.status_code, r.json()) == (404, {"detail": "Not Found"})
+        assert fresh.post("/api/update/link", headers=bearer).status_code == 401
+        assert fresh.post("/api/app/update", headers=bearer).json() == {"detail": "no_build"}
+    access = logging.getLogger("uvicorn.access")
+    assert any(isinstance(f, app_update.RedactLinkTokens) for f in access.filters)
+    assert app.state.update_notices_task is not None
+
+
 async def test_a_phone_that_lost_its_card_gets_it_back_unless_it_was_swiped_away(client, app, monkeypatch):
     starts = []
 

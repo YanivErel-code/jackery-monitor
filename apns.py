@@ -7,13 +7,19 @@ Three parts:
   bundle ID.
 * The phones that have the app installed, in /data/app-devices.json.
   Each registers itself and its push tokens after sign-in.
-* Senders: `send_alert()` for ordinary notifications,
+* Senders: `send_alert()` for ordinary notifications (`send_alert_to()`
+  for one phone),
   `live_start()` / `live_update()` / `live_end()` for the charging
   Live Activity on the lock screen, and `reload_widgets()` to make the
   widgets refresh.
 
 Apple only accepts HTTP/2, and tells us when a token is dead (410, or 400
 BadDeviceToken); dead tokens are dropped so they are not retried forever.
+
+The updater (app_update.py) also keeps on each phone's record the version
+and build it last reported (`app_version`, `app_build`, from its update
+check) and what it was last told about (`update_said`). A phone cannot set
+them by registering.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -48,6 +55,12 @@ TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,400}$")
 ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 DEAD_TOKEN_REASONS = {"BadDeviceToken", "Unregistered", "ExpiredToken", "DeviceTokenNotForTopic"}
 TOKEN_FIELDS = ("push_token", "start_token", "activity_token", "widget_token")
+# What a phone reports about itself on its update check (app_update.py).
+APP_BUILD_RE = re.compile(r"[0-9]{1,14}")
+APP_VERSION_RE = re.compile(r"[0-9A-Za-z.\-]{1,20}")
+# app-devices.json is read, changed and written back from the thread pool
+# (the routes) and the event loop (dropping a dead token): one at a time.
+_devices_lock = threading.RLock()
 
 _provider_token: tuple[str, float, str] | None = None     # (jwt, issued_at, key_id)
 
@@ -171,6 +184,11 @@ def register_device(install_id: str, patch: dict[str, Any], now: float | None = 
     install_id = str(install_id or "")
     if not ID_RE.match(install_id):
         raise ValueError("install_id must be the app's install identifier.")
+    with _devices_lock:
+        return _register(install_id, patch, now)
+
+
+def _register(install_id: str, patch: dict[str, Any], now: float | None) -> dict:
     found = devices()
     device = found.get(install_id) or {"environment": "production", "name": "iPhone"}
     if "environment" in patch:
@@ -204,49 +222,107 @@ def issue_api_token(install_id: str, now: float | None = None) -> str:
     if not ID_RE.match(str(install_id or "")):
         raise ValueError("install_id must be the app's install identifier.")
     token = secrets.token_urlsafe(32)
-    found = devices()
-    device = found.get(install_id) or {"environment": "production", "name": "iPhone"}
-    device["api_token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
-    device["updated_ts"] = time.time() if now is None else now
-    found[install_id] = device
-    _save_devices(found)
+    with _devices_lock:
+        found = devices()
+        device = found.get(install_id) or {"environment": "production", "name": "iPhone"}
+        device["api_token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
+        device["updated_ts"] = time.time() if now is None else now
+        found[install_id] = device
+        _save_devices(found)
     return token
 
 
-def verify_api_token(token: str | None) -> bool:
+def install_for_api_token(token: str | None) -> str | None:
+    """The install id whose token this is, or None."""
     if not token:
-        return False
+        return None
     digest = hashlib.sha256(token.encode()).hexdigest()
-    return any(hmac.compare_digest(digest, d.get("api_token_sha256") or "") for d in devices().values())
+    found = None
+    for install_id, device in devices().items():
+        # Every record is compared: the time taken says nothing of which matched.
+        if hmac.compare_digest(digest, device.get("api_token_sha256") or "") and found is None:
+            found = install_id
+    return found
+
+
+def verify_api_token(token: str | None) -> bool:
+    return install_for_api_token(token) is not None
+
+
+def _sound_build(build) -> str | None:
+    return build if isinstance(build, str) and APP_BUILD_RE.fullmatch(build) else None
+
+
+def note_build(install_id: str, version, build) -> None:
+    """What the phone said on its update check: its app's version and
+    build (app_update.py). A version that is not one is ignored, the build
+    is kept. Written only when it changed, and never raises into the
+    request."""
+    build = _sound_build(build)
+    if build is None:
+        return
+    version = version if isinstance(version, str) and APP_VERSION_RE.fullmatch(version) else None
+    try:
+        with _devices_lock:
+            found = devices()
+            device = found.get(str(install_id or ""))
+            if not device:
+                return
+            changed = {"app_build": build, **({"app_version": version} if version else {})}
+            if all(device.get(k) == v for k, v in changed.items()):
+                return
+            device.update(changed)
+            _save_devices(found)
+    except Exception as error:
+        log.warning("could not note a phone's app build: %s", type(error).__name__)
+
+
+def note_update_said(install_id: str, offer: str) -> None:
+    """The phone was told of this offer (app_update.Notices: a build, or a
+    rollback to one): never again."""
+    with _devices_lock:
+        found = devices()
+        device = found.get(install_id)
+        if device and device.get("update_said") != offer:
+            device["update_said"] = offer
+            _save_devices(found)
+
+
+def gets_alerts(device: dict) -> bool:
+    """Has a push token for notifications."""
+    return bool(device.get("push_token"))
 
 
 def remove_device(install_id: str) -> bool:
-    found = devices()
-    if install_id not in found:
-        return False
-    del found[install_id]
-    _save_devices(found)
+    with _devices_lock:
+        found = devices()
+        if install_id not in found:
+            return False
+        del found[install_id]
+        _save_devices(found)
     return True
 
 
 def _forget_token(install_id: str, field: str, token: str) -> None:
-    found = devices()
-    device = found.get(install_id)
-    if device and device.get(field) == token:
-        device[field] = None
-        _save_devices(found)
+    with _devices_lock:
+        found = devices()
+        device = found.get(install_id)
+        if device and device.get(field) == token:
+            device[field] = None
+            _save_devices(found)
 
 
 def clear_activity_tokens(*, ended_ts: float | None = None) -> None:
     """A new Live Activity gets new tokens; the old ones are useless.
     `ended_ts` notes that the monitor ended the card itself."""
-    found = devices()
-    if any(d.get("activity_token") for d in found.values()):
-        for device in found.values():
-            if ended_ts is not None and device.get("activity_token"):
-                device["ended_ts"] = ended_ts
-            device["activity_token"] = None
-        _save_devices(found)
+    with _devices_lock:
+        found = devices()
+        if any(d.get("activity_token") for d in found.values()):
+            for device in found.values():
+                if ended_ts is not None and device.get("activity_token"):
+                    device["ended_ts"] = ended_ts
+                device["activity_token"] = None
+            _save_devices(found)
 
 
 def public_status() -> dict[str, Any]:
@@ -257,6 +333,7 @@ def public_status() -> dict[str, Any]:
         "team_id": config.get("team_id"), "key_id": config.get("key_id"), "bundle_id": config.get("bundle_id"),
         "devices": [{"install_id": install_id, "name": d.get("name"), "environment": d.get("environment"),
                      "updated_ts": d.get("updated_ts"), "alerts": bool(d.get("push_token")),
+                     "app_version": d.get("app_version"), "app_build": _sound_build(d.get("app_build")),
                      "live_activity": bool(d.get("start_token")), "widgets": bool(d.get("widget_token"))}
                     for install_id, d in sorted(devices().items(), key=lambda kv: -(kv[1].get("updated_ts") or 0))],
     }
@@ -264,10 +341,13 @@ def public_status() -> dict[str, Any]:
 
 # ---- sending ----------------------------------------------------------
 
-def alert_payload(title: str, message: str, *, priority: str, rule: str, page: str | None = None) -> dict:
+def alert_payload(title: str, message: str, *, priority: str, rule: str, page: str | None = None,
+                  kind: str | None = None) -> dict:
     """`page` is the dashboard page the app opens when the notification is
-    tapped. A low-priority notification is delivered silently: it waits in
-    Notification Centre without lighting the screen or making a sound."""
+    tapped; `kind` tells the app what else the tap means ("update": install
+    the published build). A low-priority notification is delivered
+    silently: it waits in Notification Centre without lighting the screen
+    or making a sound."""
     aps: dict[str, Any] = {"alert": {"title": title, "body": message}, "thread-id": rule}
     if priority == "low":
         aps["interruption-level"] = "passive"
@@ -277,6 +357,8 @@ def alert_payload(title: str, message: str, *, priority: str, rule: str, page: s
     payload: dict[str, Any] = {"aps": aps}
     if page:
         payload["page"] = page
+    if kind:
+        payload["kind"] = kind
     return payload
 
 
@@ -324,15 +406,16 @@ async def _post(client: httpx.AsyncClient, config: dict, environment: str, token
 
 
 async def _send_to_all(field: str, payload: dict, *, push_type: str, priority: int,
-                       collapse_id: str | None = None, only=None,
+                       collapse_id: str | None = None, only=None, install: str | None = None,
                        client: httpx.AsyncClient | None = None) -> str | None:
-    """Push to every phone that has a token of this kind. Returns None if
-    at least one phone accepted it, otherwise why nothing was delivered."""
+    """Push to every phone that has a token of this kind (`install`: to
+    that phone only). Returns None if at least one phone accepted it,
+    otherwise why nothing was delivered."""
     config = _config()
     if not config:
         return "Push is not set up yet: the Apple push key is missing."
     targets = [(install_id, d) for install_id, d in devices().items()
-               if d.get(field) and (only is None or only(d))]
+               if d.get(field) and (only is None or only(d)) and (install is None or install_id == install)]
     if not targets:
         return "No phone is registered. Open the Jackery app and allow notifications."
     owned = client is None
@@ -361,6 +444,15 @@ async def send_alert(title: str, message: str, *, priority: str = "default", rul
     return await _send_to_all(
         "push_token", alert_payload(title, message, priority=priority, rule=rule, page=page),
         push_type="alert", priority=5 if priority == "low" else 10, collapse_id=rule, client=client)
+
+
+async def send_alert_to(install_id: str, title: str, message: str, *, page: str | None = None,
+                        kind: str | None = None, client: httpx.AsyncClient | None = None) -> str | None:
+    """One notification to one phone (app_update.Notices)."""
+    return await _send_to_all(
+        "push_token", alert_payload(title, message, priority="default", rule=kind or "alert",
+                                    page=page, kind=kind),
+        push_type="alert", priority=10, collapse_id=kind, install=install_id, client=client)
 
 
 async def reload_widgets(*, client: httpx.AsyncClient | None = None) -> str | None:

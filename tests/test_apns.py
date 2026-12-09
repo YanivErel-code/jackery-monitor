@@ -103,7 +103,8 @@ def test_register_merges_tokens_and_rejects_junk(apns):
             apns.register_device(bad_id, patch)
     status = apns.public_status()["devices"]
     assert status == [{"install_id": "install-0001", "name": "Phone", "environment": "development",
-                       "updated_ts": status[0]["updated_ts"], "alerts": False, "live_activity": True, "widgets": False}]
+                       "updated_ts": status[0]["updated_ts"], "alerts": False, "app_version": None,
+                       "app_build": None, "live_activity": True, "widgets": False}]
     assert TOKEN_B not in json.dumps(status)
     assert apns.remove_device("install-0001") and not apns.remove_device("install-0001")
 
