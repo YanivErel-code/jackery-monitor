@@ -892,7 +892,8 @@ def test_the_app_updater_is_wired(client, app):
     assert any(isinstance(f, app_update.RedactLinkTokens) for f in access.filters)
     # A push request's path is the phone's push token: httpx would log it.
     for chatty in ("httpx", "httpcore", "hpack", "h2"):
-        assert logging.getLogger(chatty).getEffectiveLevel() >= logging.WARNING
+        # Its own level: the effective one comes from the root's in tests.
+        assert logging.getLogger(chatty).level >= logging.WARNING
     assert app.state.update_notices_task is not None
     assert isinstance(app.state.update_notices, app_update.Notices)
 
@@ -971,6 +972,7 @@ async def test_a_restart_apple_did_not_take_is_tried_again_then_given_up(client,
     for t in (1060, 1120, 1180, 1240, 1300):
         await app._alerts_tick(now=t)
     assert starts == [1060, 1120, 1180]                                 # three tries, then no more
+    assert "restart" not in app._alerts_memory()["live"]                 # nothing left behind
 
     # No phone left to try (the old token was dropped): it stops at once.
     starts.clear()
