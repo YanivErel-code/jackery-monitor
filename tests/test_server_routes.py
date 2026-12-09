@@ -969,10 +969,13 @@ async def test_a_restart_apple_did_not_take_is_tried_again_then_given_up(client,
     answers[:] = ["Apple refused it: BadDeviceToken", "Could not reach Apple: ConnectError",
                   "Apple refused it: TopicDisallowed", "Apple refused it: TopicDisallowed"]
     client.post("/api/app/devices", json={"install_id": "install-0001", "activity_token": "", "activity_gone": "launch"})
-    for t in (1060, 1120, 1180, 1240, 1300):
+    for t in (1060, 1120, 1180):
+        await app._alerts_tick(now=t)
+    assert starts == [1060, 1120, 1180]
+    assert "restart" not in app._alerts_memory()["live"]                 # given up, nothing left behind
+    for t in (1240, 1300):
         await app._alerts_tick(now=t)
     assert starts == [1060, 1120, 1180]                                 # three tries, then no more
-    assert "restart" not in app._alerts_memory()["live"]                 # nothing left behind
 
     # No phone left to try (the old token was dropped): it stops at once.
     starts.clear()
