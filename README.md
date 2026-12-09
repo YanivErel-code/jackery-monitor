@@ -380,6 +380,53 @@ To update the **compose file itself** (env, services, ports), copy the
 new `docker-compose.yml` to your NAS via File Station and recreate the
 project.
 
+### The iPhone app's updates (one-time NAS setup)
+
+The app updates itself from builds the app repo's `scripts/publish.sh`
+puts on the NAS (`app_update.py`). A release only re-pins the image in the
+NAS's own `docker-compose.yml`, so these steps are done once, by hand, in
+this order:
+
+1. Create the builds folder **as the ssh user** (publish.sh writes it over
+   ssh), before any `compose up` that mounts it: otherwise Docker creates it
+   owned by root.
+
+   ```
+   ssh nas "mkdir -p /volume1/docker/jackery-monitor/app-builds && chmod 755 /volume1/docker/jackery-monitor/app-builds"
+   ```
+
+2. In `/volume1/docker/jackery-monitor/docker-compose.yml`, in the
+   `jackery-monitor` service, add under `environment:`
+
+   ```
+   JACKERY_PUBLIC_URL: "${JACKERY_PUBLIC_URL:-}"
+   ```
+
+   and under `volumes:`
+
+   ```
+   - ./app-builds:/app-builds:ro
+   ```
+
+3. In `/volume1/docker/jackery-monitor/.env`, set the https address the
+   dashboard has behind Cloudflare Access (which lets `/api/app/*` through,
+   as iOS's installer sends no cookie):
+
+   ```
+   JACKERY_PUBLIC_URL=https://<your jackery host>
+   ```
+
+4. `sudo docker compose up -d` in that folder, then check:
+
+   ```
+   sudo docker exec jackery-monitor python -m app_update status
+   ```
+
+   `builds_mounted` and `builds_readable` true, `public_url` ok. A build
+   signed ad hoc uses production push: it is offered only once Apple takes
+   the push key for production (`production_push` allowed; the monitor
+   asks at startup and when a key is saved).
+
 ## Quick start — macOS dev
 
 Bridge runs on the Mac (uses macOS Keychain for credentials), dashboard

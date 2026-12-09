@@ -86,6 +86,11 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger("jackery-monitor")
 # An install link's path carries its token: never in the access log.
 logging.getLogger("uvicorn.access").addFilter(app_update.RedactLinkTokens())
+# httpx logs every request URL at INFO, and the path of a push request is
+# the phone's push token; hpack and h2 (HTTP/2, used for Apple push) log
+# every header at DEBUG. Our own modules log what matters without them.
+for _chatty in ("httpx", "httpcore", "hpack", "h2"):
+    logging.getLogger(_chatty).setLevel(logging.WARNING)
 
 # ---------- config ----------
 WEB_DIR = Path(__file__).parent / "web"
@@ -4502,8 +4507,9 @@ async def lifespan(app: FastAPI):
     )
     state.alerts_task = asyncio.create_task(alerts_loop())
     # "Update available" for the iPhone app, once per build to each phone
-    # that is behind (app_update.py).
-    state.update_notices_task = asyncio.create_task(app_update.Notices().run())
+    # that is behind, and the production push check (app_update.py).
+    state.update_notices = app_update.Notices()
+    state.update_notices_task = asyncio.create_task(state.update_notices.run())
     yield
     for task in lg_tasks:
         task.cancel()
@@ -6119,12 +6125,20 @@ def _full_charge_plug_stuck_ts(device_sn: str | None, status: dict) -> float | N
     return since if since is not None and time.time() - since >= FULL_CHARGE_PLUG_STUCK_S else None
 
 
+# Passes a Live Activity restart is tried on before it waits for the phone.
+LIVE_RESTART_TRIES = 3
+
+
 async def _live_activity_tick(memory: dict[str, Any], config: dict[str, Any],
                               summary: dict[str, Any], now: float) -> str | None:
     """Start, refresh or end the charging Live Activity on the phone."""
     wanted = config["enabled"] and config["live_activity"] and apns.is_configured()
     content = alerts.live_content(summary, solar=config["live_solar"]) if wanted else None
-    # A phone that lost its card (an app update removes it) asked for it back.
+    # A phone that lost its card (an app update removes it) asked for it
+    # back. A start Apple didn't take is tried again on the next passes,
+    # LIVE_RESTART_TRIES in all (a dead token is dropped by the try, so the
+    # next one goes to a newer token, if the phone has sent one). With no
+    # phone left to try, the phone's next start token asks again.
     restart = memory["live"].pop("restart", None)
     if restart and content is not None and memory["live"] and "ended_ts" not in memory["live"]:
         headline = summary.get("headline") or {}
@@ -6132,6 +6146,9 @@ async def _live_activity_tick(memory: dict[str, Any], config: dict[str, Any],
                                       alert=(content["status"], headline.get("title") or ""), now=now)
         if error:
             log.info("live activity restart not delivered: %s", error)
+            left = int(restart) - 1
+            if error != apns.NO_PHONE and left > 0:
+                memory["live"]["restart"] = left
     if not wanted and memory["live"]:
         memory["live"].clear()              # switched off: no lingering
         action = "end"
@@ -6282,6 +6299,10 @@ def api_alerts_push_key(body: dict):
         apns.save_key(body.get("team_id"), body.get("key_id"), body.get("bundle_id"), body.get("key_pem"))
     except ValueError as error:
         raise HTTPException(400, str(error)) from None
+    # Whether Apple takes it for production: asked now, not at the next round.
+    notices = getattr(state, "update_notices", None)
+    if notices is not None:
+        notices.key_changed()
     return {"ok": True, "push": apns.public_status()}
 
 
@@ -6296,6 +6317,7 @@ def api_app_devices_register(body: dict):
     """The iOS app registers itself and its push tokens here after
     sign-in, and again whenever Apple hands it a new token."""
     body = body or {}
+    before = apns.devices().get(str(body.get("install_id") or ""), {})
     try:
         device = apns.register_device(body.get("install_id"), body)
     except ValueError as error:
@@ -6305,11 +6327,15 @@ def api_app_devices_register(body: dict):
                  body.get("activity_gone"), body.get("activities"))
     # The app starts up and finds no card although one should be showing:
     # an app update removed it. Bring it back on the next pass, unless the
-    # owner swiped this session's card away.
+    # owner swiped this session's card away. Also when a new push-to-start
+    # token arrives for a phone with no card: the start tried before it may
+    # have gone to the old one (after a move to the other push service).
     live = _alerts_memory()["live"]
-    if (body.get("activity_gone") == "launch" and live
+    fresh_start = (bool(device.get("start_token")) and device.get("start_token") != before.get("start_token")
+                   and not device.get("activity_token"))
+    if ((body.get("activity_gone") == "launch" or fresh_start) and live
             and (device.get("activity_dismissed_ts") or 0) < live.get("started_ts", 0)):
-        live["restart"] = True
+        live["restart"] = LIVE_RESTART_TRIES
     return {"ok": True}
 
 

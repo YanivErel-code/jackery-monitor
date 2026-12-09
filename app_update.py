@@ -24,7 +24,11 @@ hashed once (always off the event loop: callers on it use asyncio.to_thread).
 
 `problem`, the first that applies: no_build, unreadable, mismatch,
 too_large, no_public_address (JACKERY_PUBLIC_URL is not an https address),
-none. A phone is offered the build only under none.
+push_refused (a production-push build while Apple has not accepted the
+monitor's key for production, apns.production_push), none. A phone is
+offered the build only under none: an ad hoc build moves a phone to
+production push, which a key limited to the sandbox would silently break
+(alerts, widgets, the Live Activity).
 
 Install links (`Links`). Tokens are HMAC-signed with a key derived from the
 at-rest key (nothing new stored): a link token (15 min) in the page and
@@ -39,7 +43,9 @@ the credential.
 
 `Notices` pushes "A new version of Jackery is ready." once per build to each
 phone that takes alerts and is behind (and, with its own words, once per
-rollback to the phones on the build it goes back from).
+rollback to the phones on the build it goes back from), and runs the
+production push check (apns.check_production) at startup, when a key is
+saved and while it is unknown.
 
     python -m app_update status
 
@@ -100,7 +106,8 @@ IPA_NAME = "Jackery.ipa"
 APP_NAME = "Jackery"
 # What each signing pushes through (DESIGN 3.4, 8).
 SIGNINGS = {"ad-hoc": "production", "development": "development"}
-PROBLEMS = ("no_build", "unreadable", "mismatch", "too_large", "no_public_address", "none")
+PROBLEMS = ("no_build", "unreadable", "mismatch", "too_large", "no_public_address", "push_refused",
+            "none")
 NOT_SERVED = ("no_build", "unreadable", "mismatch", "too_large")
 
 # ---- tokens ----
@@ -135,6 +142,7 @@ LINK_HEADERS = {**NO_STORE, "X-Frame-Options": "DENY", "X-Content-Type-Options":
 
 # ---- notices ----
 ROUND_S = 60
+RECHECK_S = 10 * 60                    # the production check, again while Apple's answer is unknown
 MAX_TRIES = 3
 TITLE = "Update available"
 BODY = "A new version of Jackery is ready."
@@ -366,8 +374,8 @@ def load_files() -> Files:
 
 def state() -> State:
     """The published build as phones are offered it, with what outside the
-    folder decides (the push key's bundle ID, the public address). Never
-    raises; blocking (see load_files)."""
+    folder decides (the push key's bundle ID, the public address, the
+    production check). Never raises; blocking (see load_files)."""
     files = load_files()
     if files.problem != "none":
         return State(files.problem, files.serving, None, None)
@@ -377,6 +385,9 @@ def state() -> State:
         return State("mismatch", files.serving, None, None)
     if public_base() is None:
         return State("no_public_address", files.serving, build, files.rollback_from)
+    if (build.push_environment == "production" and config
+            and apns.production_push()["state"] != "allowed"):
+        return State("push_refused", files.serving, build, files.rollback_from)
     return State("none", files.serving, build, files.rollback_from)
 
 
@@ -406,6 +417,12 @@ def summary(st: State | None = None) -> dict:
     return {"published": published,
             "rollback_from": st.rollback_from if published is not None else None,
             "problem": st.problem}
+
+
+def builds_mounted() -> bool:
+    """The builds folder is there at all: on the NAS it is a volume in
+    docker-compose.yml, which a release doesn't add by itself."""
+    return os.path.isdir(builds_dir())
 
 
 def builds_readable(st: State | None = None) -> bool:
@@ -835,7 +852,9 @@ class Links:
         st = await asyncio.to_thread(state)
         if st.serving is None or int(ticket.build) != int(st.serving):
             return None, self._refused("wrong_build", ticket, now)
-        if st.problem != "none" or st.build is None:
+        # push_refused: the dashboard's own link still installs it (the
+        # phone was not offered it, and its owner chose to).
+        if st.problem not in ("none", "push_refused") or st.build is None:
             return None, self._refused("files", ticket, now)
         return (ticket, st), None
 
@@ -945,21 +964,60 @@ def _answer(body: bytes, content_type: str, head: bool) -> Response:
 # ---------------------------------------------------------------------------
 
 class Notices:
-    """Tells each phone that is behind, once per build. `pusher` stands in
-    for apns.send_alert_to in tests; `clock` for time.time."""
+    """Tells each phone that is behind, once per build, and runs the
+    production push check. `pusher` stands in for apns.send_alert_to in
+    tests, `checker` for apns.check_production, `clock` for time.time."""
 
-    def __init__(self, *, pusher=None, clock=None):
+    def __init__(self, *, pusher=None, checker=None, clock=None):
         self._push = pusher or apns.send_alert_to
+        self._check = checker or apns.check_production
         self._clock = clock or time.time
         self._failed: dict[tuple[str, str], int] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake: asyncio.Event | None = None
+        self._checked_once = False
+        self._check_started = float("-inf")
+
+    def key_changed(self) -> None:
+        """A key was saved: check it now, not at the next round. Safe from
+        any thread (the key route is a plain def, run in the threadpool):
+        the wake-up is set on run()'s own loop, as an asyncio.Event must be."""
+        self._checked_once = False
+        loop, wake = self._loop, self._wake
+        if loop is not None and wake is not None:
+            with contextlib.suppress(RuntimeError):       # that loop has closed
+                loop.call_soon_threadsafe(wake.set)
 
     async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
         while True:
-            try:
-                await self.round()
-            except Exception:
-                log.exception("update notice round failed")
-            await asyncio.sleep(ROUND_S)
+            for step, what in ((self.production_round, "production push check"),
+                               (self.round, "update notice round")):
+                try:
+                    await step()
+                except Exception:
+                    log.exception("%s failed", what)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), ROUND_S)
+            self._wake.clear()
+
+    async def check_now(self) -> None:
+        """Ask Apple whether it takes the key for production."""
+        if not apns.is_configured():
+            return
+        self._check_started = self._clock()
+        self._checked_once = True
+        await self._check(now=self._check_started)
+
+    async def production_round(self) -> None:
+        """At startup and after a key is saved; again every RECHECK_S while
+        Apple's answer is unknown."""
+        if not apns.is_configured():
+            return
+        unknown = apns.production_push()["state"] == "unknown"
+        if not self._checked_once or (unknown and self._clock() - self._check_started >= RECHECK_S):
+            await self.check_now()
 
     async def round(self) -> list[str]:
         """Tell each phone that is behind, once per build. Returns the
@@ -1066,12 +1124,14 @@ def router(links: Links) -> APIRouter:
             found["install"] = {"download": links.progress(link, phone, build)}
         return found
 
-    async def _install_link(who: str):
+    async def _install_link(who: str, *, refuse_push: bool):
         st = await asyncio.to_thread(state)
         if st.build is None:
             raise HTTPException(409, "no_build")
         if st.problem == "no_public_address":
             raise HTTPException(409, "no_public_address")
+        if refuse_push and st.problem == "push_refused":
+            raise HTTPException(409, "push_refused")
         try:
             made = links.mint_link(who, st)
         except TooMany as many:
@@ -1085,13 +1145,14 @@ def router(links: Links) -> APIRouter:
         (also for a phone that is not behind: a reinstall). The body is
         ignored."""
         phone = await run_in_threadpool(phone_of, request)
-        return await _install_link(phone or DASHBOARD)
+        return await _install_link(phone or DASHBOARD, refuse_push=True)
 
     @routes.post("/api/update/link")
     async def api_update_link(request: Request):
         """The same link for the dashboard, to open in Safari on a phone.
-        Not under /api/app/, so an app token alone can't get one."""
-        return await _install_link(DASHBOARD)
+        Not under /api/app/, so an app token alone can't get one. Also
+        under push_refused: whoever installs that way chose to."""
+        return await _install_link(DASHBOARD, refuse_push=False)
 
     @routes.api_route(UPDATE_LINKS + "{token}/", methods=["GET", "HEAD"])
     async def api_update_page(token: str, request: Request):
@@ -1116,10 +1177,15 @@ def router(links: Links) -> APIRouter:
 
 def status() -> dict:
     """For publish.sh: whether the monitor can serve a build. No hostname,
-    path, key ID or token."""
+    path, key ID or token. `builds_mounted` false: the container has no
+    builds folder at all (the NAS's docker-compose.yml lacks the volume);
+    `builds_readable` false with it mounted: it can't read the folder."""
     st = state()
+    push = apns.production_push()
     return {"problem": st.problem, "serving_build": st.serving,
+            "production_push": push["state"], "production_reason": push["reason"],
             "public_url": "ok" if public_base() else "missing",
+            "builds_mounted": builds_mounted(),
             "builds_readable": builds_readable(st)}
 
 

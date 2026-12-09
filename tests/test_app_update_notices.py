@@ -40,12 +40,19 @@ class Pusher:
         return self.answer
 
 
+def allow_production(state: str = "allowed", reason: str | None = None) -> None:
+    """What apns.check_production keeps once Apple has answered."""
+    apns._write(apns._production_file(), {"key_id": "KEY1234567", "state": state,
+                                          "reason": reason, "checked_at": 1.0})
+
+
 class Home:
     """A monitor with a push key, a published build, and phones."""
 
     def __init__(self, builds):
         self.builds, self.pusher = builds, Pusher()
         apns.save_key("TEAM123456", "KEY1234567", ud.BUNDLE, PEM)
+        allow_production()
         self.notices = self.start()
 
     def start(self) -> app_update.Notices:

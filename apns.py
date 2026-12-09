@@ -20,11 +20,21 @@ The updater (app_update.py) also keeps on each phone's record the version
 and build it last reported (`app_version`, `app_build`, from its update
 check) and what it was last told about (`update_said`). A phone cannot set
 them by registering.
+
+A phone moves between Apple's two push services when a cable (development)
+build is replaced by a published (ad hoc, production) one, or back: its
+old tokens belong to the old service, so a registration that changes the
+environment drops each token it doesn't send anew (`_register`). Whether
+Apple takes the key for production at all is `check_production`, kept
+with the Key ID in /data/apns-production.json (`production_push`): the
+updater holds a production build back until it has.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -54,6 +64,16 @@ ENDED_REPORT_WINDOW_S = 120
 TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,400}$")
 ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 DEAD_TOKEN_REASONS = {"BadDeviceToken", "Unregistered", "ExpiredToken", "DeviceTokenNotForTopic"}
+NO_KEY = "Push is not set up yet: the Apple push key is missing."
+NO_PHONE = "No phone is registered. Open the Jackery app and allow notifications."
+UNREACHABLE = "Could not reach Apple"
+# The production check (check_production): one background push to this
+# made-up token, first on the sandbox, then on production. Apple answers
+# BadDeviceToken when it accepted the key and rejected only the token.
+PRODUCTION_PROBE_TOKEN = hashlib.sha256(b"jackery/production-check").hexdigest()
+PRODUCTION_CHECK_TIMEOUT_S = 20.0
+REFUSED_TOPIC_REASONS = {"TopicDisallowed", "BadTopic"}
+BOTH_HOSTS_REFUSED = "the key is refused on both hosts"
 TOKEN_FIELDS = ("push_token", "start_token", "activity_token", "widget_token")
 # What a phone reports about itself on its update check (app_update.py).
 APP_BUILD_RE = re.compile(r"[0-9]{1,14}")
@@ -71,6 +91,13 @@ def _config_file() -> str:
 
 def _devices_file() -> str:
     return os.environ.get("JACKERY_APP_DEVICES_FILE", "/data/app-devices.json")
+
+
+def _production_file() -> str:
+    """The last production check's answer, with the Key ID it was made
+    with. On disk rather than only in memory, so `python -m app_update
+    status` (another process, for publish.sh) sees it too."""
+    return os.environ.get("JACKERY_APNS_PRODUCTION_FILE", "/data/apns-production.json")
 
 
 def _read(path: str) -> dict:
@@ -121,6 +148,7 @@ def save_key(team_id: str, key_id: str, bundle_id: str, key_pem: str) -> None:
     _write(_config_file(), {"team_id": team_id, "key_id": key_id, "bundle_id": bundle_id,
                             "key": crypto_util.encrypt(str(key_pem).encode())})
     _provider_token = None
+    _forget_production()
 
 
 def remove_key() -> None:
@@ -130,6 +158,7 @@ def remove_key() -> None:
     except FileNotFoundError:
         pass
     _provider_token = None
+    _forget_production()
 
 
 def _config() -> dict | None:
@@ -190,10 +219,16 @@ def register_device(install_id: str, patch: dict[str, Any], now: float | None = 
 
 def _register(install_id: str, patch: dict[str, Any], now: float | None) -> dict:
     found = devices()
-    device = found.get(install_id) or {"environment": "production", "name": "iPhone"}
+    stored = found.get(install_id) or {}
+    device = {"environment": "production", "name": "iPhone", **stored}
+    moved = False
     if "environment" in patch:
-        if patch["environment"] not in HOSTS:
+        if not isinstance(patch["environment"], str) or patch["environment"] not in HOSTS:
             raise ValueError("environment must be production or development.")
+        # A phone that moved to the other Apple push service (a cable build
+        # replaced by a published one, or back): the tokens it had belong
+        # to the old one.
+        moved = "environment" in stored and stored["environment"] != patch["environment"]
         device["environment"] = patch["environment"]
     if "name" in patch:
         device["name"] = str(patch["name"] or "iPhone")[:60]
@@ -203,6 +238,11 @@ def _register(install_id: str, patch: dict[str, Any], now: float | None) -> dict
             if token and not TOKEN_RE.match(token):
                 raise ValueError(f"{field} is not a valid push token.")
             device[field] = token or None
+        # The environment changed: without a new token the old one is
+        # dropped (nothing goes to the wrong service meanwhile), and the
+        # old token sent again with the new environment is not kept.
+        if moved and (field not in patch or device.get(field) == stored.get(field)):
+            device[field] = None
     device["updated_ts"] = time.time() if now is None else now
     # A card the monitor ended itself also reports as dismissed; that is not the owner's doing.
     if patch.get("activity_gone") == "dismissed" and device["updated_ts"] - device.get("ended_ts", 0) > ENDED_REPORT_WINDOW_S:
@@ -383,9 +423,10 @@ def live_payload(event: str, content: dict, now: float, *, device_name: str | No
 
 async def _post(client: httpx.AsyncClient, config: dict, environment: str, token: str,
                 payload: dict, *, push_type: str, priority: int, collapse_id: str | None = None,
-                now: float | None = None) -> tuple[bool, str | None]:
+                now: float | None = None, status: list[int] | None = None) -> tuple[bool, str | None]:
     """One push. Returns (delivered, reason). The reason is Apple's own
-    word, such as BadDeviceToken, or a short description of a network failure."""
+    word, such as BadDeviceToken, or a short description of a network
+    failure. `status` gets the HTTP status when Apple answered."""
     # Live Activity and widget pushes each have a topic of their own.
     topic = config["bundle_id"] + (f".push-type.{push_type}" if push_type in ("liveactivity", "widgets") else "")
     headers = {"authorization": f"bearer {provider_token(config, now)}", "apns-topic": topic,
@@ -395,7 +436,9 @@ async def _post(client: httpx.AsyncClient, config: dict, environment: str, token
     try:
         response = await client.post(f"{HOSTS[environment]}/3/device/{token}", headers=headers, json=payload)
     except httpx.HTTPError as error:
-        return False, f"Could not reach Apple: {type(error).__name__}"
+        return False, f"{UNREACHABLE}: {type(error).__name__}"
+    if status is not None:
+        status.append(response.status_code)
     if response.status_code == 200:
         return True, None
     try:
@@ -413,11 +456,11 @@ async def _send_to_all(field: str, payload: dict, *, push_type: str, priority: i
     otherwise why nothing was delivered."""
     config = _config()
     if not config:
-        return "Push is not set up yet: the Apple push key is missing."
+        return NO_KEY
     targets = [(install_id, d) for install_id, d in devices().items()
                if d.get(field) and (only is None or only(d)) and (install is None or install_id == install)]
     if not targets:
-        return "No phone is registered. Open the Jackery app and allow notifications."
+        return NO_PHONE
     owned = client is None
     client = client or httpx.AsyncClient(http2=True, timeout=10)
     delivered, reasons = 0, []
@@ -492,3 +535,112 @@ async def live_end(content: dict, *, now: float | None = None,
                                push_type="liveactivity", priority=10, client=client)
     clear_activity_tokens(ended_ts=now)
     return error
+
+
+# ---- may the key push to production? ----------------------------------
+
+def _forget_production() -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(_production_file())
+
+
+def production_push() -> dict[str, Any]:
+    """`state`: "allowed" (Apple took the key on production), "refused"
+    (with Apple's `reason`), "unknown" (not checked yet with this key, or
+    Apple could not be asked) or "no_key"; `checked_at`, when it was last
+    asked. A result made with another Key ID counts as unknown."""
+    config = _config()
+    if not config:
+        return {"state": "no_key", "reason": None, "checked_at": None}
+    found = _read(_production_file())
+    state = found.get("state")
+    if found.get("key_id") != config["key_id"] or state not in ("allowed", "refused", "unknown"):
+        return {"state": "unknown", "reason": None, "checked_at": None}
+    reason = found.get("reason") if state == "refused" and isinstance(found.get("reason"), str) else None
+    checked = found.get("checked_at")
+    checked = float(checked) if isinstance(checked, int | float) and not isinstance(checked, bool) else None
+    return {"state": state, "reason": reason, "checked_at": checked}
+
+
+async def _probe(client: httpx.AsyncClient, config: dict, environment: str,
+                 now: float) -> tuple[int | None, str | None]:
+    status: list[int] = []
+    _, reason = await _post(client, config, environment, PRODUCTION_PROBE_TOKEN,
+                            {"aps": {"content-available": 1}}, push_type="background",
+                            priority=5, now=now, status=status)
+    return (status[0] if status else None), reason
+
+
+def _classify(sandbox: tuple[int | None, str | None],
+              production: tuple[int | None, str | None]) -> tuple[str, str | None, str]:
+    """(state, reason, what to log)."""
+    (sb_status, sb_reason), (pr_status, pr_reason) = sandbox, production
+    if pr_status == 400 and pr_reason == "BadDeviceToken":
+        return "allowed", None, "allowed"
+    if sb_status == 403 and pr_status == 403:
+        return "refused", BOTH_HOSTS_REFUSED, f"refused ({BOTH_HOSTS_REFUSED})"
+    if sb_status == 400 and sb_reason == "BadDeviceToken" and (
+            pr_status == 403 or (pr_status == 400 and pr_reason in REFUSED_TOPIC_REASONS)):
+        return "refused", pr_reason, f"refused ({pr_reason})"
+    if pr_status is None and pr_reason and pr_reason.startswith(f"{UNREACHABLE}: "):
+        why = pr_reason.split(": ", 1)[1]
+    elif sb_status is None and sb_reason and sb_reason.startswith(f"{UNREACHABLE}: "):
+        why = sb_reason.split(": ", 1)[1]
+    else:
+        why = pr_reason or "no answer"
+    return "unknown", None, f"unknown ({why})"
+
+
+async def _check_production(config: dict, client: httpx.AsyncClient | None,
+                            now: float) -> tuple[str, str | None, str]:
+    global _provider_token
+    owned = client is None
+    client = client or httpx.AsyncClient(http2=True, timeout=10)
+    try:
+        for attempt in (1, 2):
+            try:
+                provider_token(config, now)
+            except ValueError:
+                return "unknown", None, "unknown (the key can't be read)"
+            sandbox = await _probe(client, config, "development", now)
+            production = await _probe(client, config, "production", now)
+            if attempt == 1 and "ExpiredProviderToken" in (sandbox[1], production[1]):
+                _provider_token = None           # sign a new one and ask once more
+                continue
+            return _classify(sandbox, production)
+    finally:
+        if owned:
+            await client.aclose()
+    raise AssertionError("unreachable")       # pragma: no cover
+
+
+async def check_production(client: httpx.AsyncClient | None = None,
+                           now: float | None = None) -> tuple[str, str | None]:
+    """Whether Apple takes the stored key for production push: one
+    background push to PRODUCTION_PROBE_TOKEN on the sandbox, then on
+    production (never through _send_to_all: no phone's record changes, no
+    token is dropped). Production answering BadDeviceToken: "allowed".
+    Production refusing the key (403, or TopicDisallowed / BadTopic) while
+    the sandbox took it: "refused" with Apple's reason; both hosts
+    answering 403: "refused", the key itself is bad. An expired signed
+    token is signed again once. Anything else: "unknown". The answer is
+    kept with the Key ID (production_push) and said in one log line, which
+    never holds the made-up token or the key. Never raises."""
+    config = _config()
+    if not config:
+        return "no_key", None
+    now = time.time() if now is None else now
+    try:
+        state, reason, said = await asyncio.wait_for(_check_production(config, client, now),
+                                                     PRODUCTION_CHECK_TIMEOUT_S)
+    except TimeoutError:
+        state, reason, said = "unknown", None, "unknown (TimeoutError)"
+    except Exception as error:
+        state, reason, said = "unknown", None, f"unknown ({type(error).__name__})"
+    try:
+        _write(_production_file(), {"key_id": config["key_id"], "state": state,
+                                    "reason": reason, "checked_at": now})
+    except OSError as error:
+        log.warning("could not keep the production push answer: %s", type(error).__name__)
+    log.info("production push: %s", said)
+    return state, reason

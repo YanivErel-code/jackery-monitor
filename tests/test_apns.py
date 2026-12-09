@@ -128,7 +128,7 @@ async def test_alert_push_is_what_apple_expects(ready):
 
 
 async def test_development_builds_go_to_the_sandbox(ready):
-    ready.register_device("install-0001", {"environment": "development"})
+    ready.register_device("install-0001", {"environment": "development", "push_token": "c3" * 32})
     seen, client = _capture()
     async with client:
         await ready.send_alert("t", "m", client=client)
@@ -283,3 +283,38 @@ async def test_a_card_the_monitor_ended_is_not_taken_for_one_swiped_away(ready):
     assert not ready.devices()["install-0001"].get("activity_dismissed_ts")
     ready.register_device("install-0001", {"activity_token": "", "activity_gone": "dismissed"}, now=2000)
     assert ready.devices()["install-0001"]["activity_dismissed_ts"] == 2000
+
+
+# ---- a phone moving between the two push services ----------------------
+
+def test_a_new_environment_drops_the_tokens_it_does_not_send_again(ready):
+    """A cable build replaced by a published one (or back): the old tokens
+    belong to the other service. Re-sent unchanged, they are not kept;
+    a new token is."""
+    ready.register_device("install-0001", {"widget_token": "d4" * 32, "activity_token": "e5" * 32})
+    ready.register_device("install-0001", {"environment": "development", "push_token": TOKEN_A,
+                                           "start_token": "f6" * 32})
+    device = ready.devices()["install-0001"]
+    assert device["environment"] == "development"
+    assert (device["push_token"], device["start_token"]) == (None, "f6" * 32)
+    assert (device["widget_token"], device["activity_token"]) == (None, None)
+    # The same service again: nothing moves, tokens are kept as sent.
+    ready.register_device("install-0001", {"environment": "development", "push_token": "c3" * 32})
+    ready.register_device("install-0001", {"environment": "development"})
+    device = ready.devices()["install-0001"]
+    assert (device["push_token"], device["start_token"]) == ("c3" * 32, "f6" * 32)
+
+
+def test_the_first_registration_is_not_a_move(apns):
+    apns.register_device("install-0002", {"environment": "development", "push_token": TOKEN_A})
+    assert apns.devices()["install-0002"]["push_token"] == TOKEN_A
+    # A registration without an environment (the widgets' own) moves nothing.
+    apns.register_device("install-0002", {"widget_token": TOKEN_B})
+    assert apns.devices()["install-0002"]["push_token"] == TOKEN_A
+
+
+def test_an_environment_that_is_not_a_word_is_refused(apns):
+    for bad in (["production"], {"a": 1}, "staging"):
+        with pytest.raises(ValueError):
+            apns.register_device("install-0003", {"environment": bad})
+

@@ -1359,7 +1359,8 @@ def test_malformed_and_bad_mac_are_logged_at_most_once_a_minute(site, caplog):
 # ---------------------------------------------------------------------------
 # python -m app_update status
 # ---------------------------------------------------------------------------
-STATUS_KEYS = ["problem", "serving_build", "public_url", "builds_readable"]
+STATUS_KEYS = ["problem", "serving_build", "production_push", "production_reason", "public_url",
+               "builds_mounted", "builds_readable"]
 
 
 def test_status_says_what_publish_sh_needs(builds, isolated_data, capsys, monkeypatch):
@@ -1367,13 +1368,15 @@ def test_status_says_what_publish_sh_needs(builds, isolated_data, capsys, monkey
     line = capsys.readouterr().out
     assert line.count("\n") == 1
     assert json.loads(line) == {"problem": "no_build", "serving_build": None,
-                                "public_url": "ok", "builds_readable": False}
+                                "production_push": "no_key", "production_reason": None,
+                                "public_url": "ok", "builds_mounted": False, "builds_readable": False}
     ud.publish(builds)
     (builds / ".probe").write_text("ok")
     app_update.main(["status"])
     said = json.loads(capsys.readouterr().out)
     assert list(said) == STATUS_KEYS
-    assert said == {"problem": "none", "serving_build": ud.BUILD, "public_url": "ok",
+    assert said == {"problem": "none", "serving_build": ud.BUILD, "production_push": "no_key",
+                    "production_reason": None, "public_url": "ok", "builds_mounted": True,
                     "builds_readable": True}
     monkeypatch.setenv("JACKERY_PUBLIC_URL", "http://jackery.example.com")
     app_update.main(["status"])
@@ -1392,6 +1395,7 @@ def test_status_runs_as_publish_sh_runs_it_and_says_nothing_secret(builds, isola
     env = {k: v for k, v in os.environ.items() if not k.startswith("JACKERY_")}
     env.update(JACKERY_BUILDS_DIR=str(builds), JACKERY_AT_REST_KEY_FILE=str(isolated_data / ".key"),
                JACKERY_APNS_FILE=str(isolated_data / "apns.json"),
+               JACKERY_APNS_PRODUCTION_FILE=str(isolated_data / "apns-production.json"),
                JACKERY_APP_DEVICES_FILE=str(isolated_data / "app-devices.json"),
                JACKERY_LOCATION_FILE=str(isolated_data / "location.json"),
                JACKERY_PUBLIC_URL=PUBLIC, PYTHONDONTWRITEBYTECODE="1")
@@ -1399,12 +1403,34 @@ def test_status_runs_as_publish_sh_runs_it_and_says_nothing_secret(builds, isola
                          capture_output=True, text=True, timeout=60, check=True)
     said = json.loads(out.stdout)
     assert list(said) == STATUS_KEYS
-    assert said == {"problem": "mismatch", "serving_build": ud.BUILD, "public_url": "ok",
+    assert said == {"problem": "mismatch", "serving_build": ud.BUILD, "production_push": "unknown",
+                    "production_reason": None, "public_url": "ok", "builds_mounted": True,
                     "builds_readable": True}
     for secret in ("example.com", str(isolated_data), "KEY1234567", "TEAM123456", ud.BUNDLE,
                    "/app-builds", "/"):
         assert secret not in out.stdout
     assert out.stderr == ""
+
+
+def test_status_tells_a_folder_not_mounted_from_one_it_cannot_read(builds, capsys):
+    """The NAS's docker-compose.yml without the volume: no folder at all in
+    the container, which publish.sh must not blame on a Synology ACL."""
+    app_update.main(["status"])
+    said = json.loads(capsys.readouterr().out)
+    assert (said["builds_mounted"], said["builds_readable"]) == (False, False)
+    builds.mkdir()
+    builds.chmod(0)
+    try:
+        if os.access(builds, os.R_OK):
+            pytest.skip("running as root: every folder reads")
+        app_update.main(["status"])
+        said = json.loads(capsys.readouterr().out)
+        assert (said["builds_mounted"], said["builds_readable"]) == (True, False)
+    finally:
+        builds.chmod(0o755)
+    app_update.main(["status"])
+    said = json.loads(capsys.readouterr().out)
+    assert (said["builds_mounted"], said["builds_readable"]) == (True, True)
 
 
 # ---------------------------------------------------------------------------
