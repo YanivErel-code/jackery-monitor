@@ -38,6 +38,7 @@ def isolated_data(tmp_path, monkeypatch):
     monkeypatch.setenv("JACKERY_ALERTS_FILE",          str(data / "alerts.json"))
     monkeypatch.setenv("JACKERY_ALERTS_STATE_FILE",    str(data / "alerts-state.json"))
     monkeypatch.setenv("JACKERY_APNS_FILE",            str(data / "apns.json"))
+    monkeypatch.setenv("JACKERY_APNS_PRODUCTION_FILE", str(data / "apns-production.json"))
     monkeypatch.setenv("JACKERY_APP_DEVICES_FILE",     str(data / "app-devices.json"))
     monkeypatch.setenv("JACKERY_SMART_CHARGE_FILE",    str(data / "smart_charge.json"))
     monkeypatch.setenv("JACKERY_FULL_CHARGE_STATE_FILE", str(data / "full_charge_state.json"))

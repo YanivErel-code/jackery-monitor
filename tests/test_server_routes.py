@@ -869,6 +869,35 @@ def test_app_token_opens_only_the_app_api(client, app):
         assert fresh.get("/api/app/summary", headers=bearer).status_code == 401
 
 
+def test_the_app_updater_is_wired(client, app):
+    """app_update.py's routes: the check needs a sign-in (the session or the
+    app's token), an install link's routes are public (the token in the
+    path is the credential), the dashboard's link route is not under
+    /api/app/, the access log never shows a link's token, and the
+    "Update available" notices run beside the alerts."""
+    import logging
+
+    import app_update
+    token = client.post("/api/app/token", json={"install_id": "install-0001"}).json()["token"]
+    bearer = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/app/update?build=7").status_code == 200
+    with TestClient(app.app, follow_redirects=False) as fresh:               # no session cookie
+        assert fresh.get("/api/app/update?build=7").status_code == 401
+        assert fresh.get("/api/app/update?build=7", headers=bearer).json()["problem"] == "no_build"
+        r = fresh.get("/api/app/update/" + "A" * 62 + "/manifest.plist")
+        assert (r.status_code, r.json()) == (404, {"detail": "Not Found"})
+        assert fresh.post("/api/update/link", headers=bearer).status_code == 401
+        assert fresh.post("/api/app/update", headers=bearer).json() == {"detail": "no_build"}
+    access = logging.getLogger("uvicorn.access")
+    assert any(isinstance(f, app_update.RedactLinkTokens) for f in access.filters)
+    # A push request's path is the phone's push token: httpx would log it.
+    for chatty in ("httpx", "httpcore", "hpack", "h2"):
+        # Its own level: the effective one comes from the root's in tests.
+        assert logging.getLogger(chatty).level >= logging.WARNING
+    assert app.state.update_notices_task is not None
+    assert isinstance(app.state.update_notices, app_update.Notices)
+
+
 async def test_a_phone_that_lost_its_card_gets_it_back_unless_it_was_swiped_away(client, app, monkeypatch):
     starts = []
 
@@ -899,6 +928,110 @@ async def test_a_phone_that_lost_its_card_gets_it_back_unless_it_was_swiped_away
     client.post("/api/app/devices", json={"install_id": "install-0001", "activity_token": "", "activity_gone": "launch"})
     await app._alerts_tick(now=1180)
     assert starts == [False, True]
+
+
+def test_saving_a_push_key_asks_apple_about_production_at_once(client, app, monkeypatch):
+    woken = []
+    monkeypatch.setattr(app.state, "update_notices", type("N", (), {"key_changed": lambda self: woken.append(1)})(),
+                        raising=False)
+    monkeypatch.setattr(app.apns, "save_key", lambda *a: None)
+    assert client.post("/api/alerts/push_key", json={}).status_code == 200
+    assert woken == [1]
+    monkeypatch.setattr(app.apns, "save_key", lambda *a: (_ for _ in ()).throw(ValueError("bad key")))
+    assert client.post("/api/alerts/push_key", json={}).status_code == 400
+    assert woken == [1]                                                 # a key refused wakes nothing
+
+
+async def test_a_restart_apple_did_not_take_is_tried_again_then_given_up(client, app, monkeypatch):
+    """A start that reached a phone but wasn't taken (Apple refused the old
+    token, or couldn't be reached) is tried on the next passes, three in
+    all; with no phone left to try it stops."""
+    starts = []
+    answers = []
+
+    async def live_start(content, **kwargs):
+        if kwargs.get("only_missing"):
+            starts.append(kwargs["now"])
+            return answers.pop(0) if answers else None
+        return None
+
+    async def live_update(content, **kwargs):
+        return None
+
+    monkeypatch.setattr(app.apns, "live_start", live_start)
+    monkeypatch.setattr(app.apns, "live_update", live_update)
+    monkeypatch.setattr(app.apns, "is_configured", lambda: True)
+    monkeypatch.setattr(app, "_alerts_state", None)
+    monkeypatch.setattr(app, "api_app_summary", lambda: _quiet_summary("charging", 50))
+    app.alerts.set_config({"enabled": True})
+    await app._alerts_tick(now=1000)
+
+    answers[:] = ["Apple refused it: BadDeviceToken", "Could not reach Apple: ConnectError",
+                  "Apple refused it: TopicDisallowed", "Apple refused it: TopicDisallowed"]
+    client.post("/api/app/devices", json={"install_id": "install-0001", "activity_token": "", "activity_gone": "launch"})
+    for t in (1060, 1120, 1180):
+        await app._alerts_tick(now=t)
+    assert starts == [1060, 1120, 1180]
+    assert "restart" not in app._alerts_memory()["live"]                 # given up, nothing left behind
+    for t in (1240, 1300):
+        await app._alerts_tick(now=t)
+    assert starts == [1060, 1120, 1180]                                 # three tries, then no more
+
+    # No phone left to try (the old token was dropped): it stops at once.
+    starts.clear()
+    answers[:] = [app.apns.NO_PHONE]
+    client.post("/api/app/devices", json={"install_id": "install-0001", "activity_token": "", "activity_gone": "launch"})
+    await app._alerts_tick(now=1360)
+    await app._alerts_tick(now=1420)
+    assert starts == [1360]
+
+
+async def test_a_new_start_token_for_a_phone_without_a_card_brings_it_back(client, app, monkeypatch):
+    """After a move to a published build the old start token fails and is
+    dropped; the phone's new one, a little later, asks for the card again.
+    The same token sent again (every launch does) asks for nothing, nor
+    does a new one from a phone whose card is showing."""
+    starts = []
+
+    async def live_start(content, **kwargs):
+        if kwargs.get("only_missing"):
+            starts.append(kwargs["now"])
+        return None
+
+    async def live_update(content, **kwargs):
+        return None
+
+    monkeypatch.setattr(app.apns, "live_start", live_start)
+    monkeypatch.setattr(app.apns, "live_update", live_update)
+    monkeypatch.setattr(app.apns, "is_configured", lambda: True)
+    monkeypatch.setattr(app, "_alerts_state", None)
+    monkeypatch.setattr(app, "api_app_summary", lambda: _quiet_summary("charging", 50))
+    app.alerts.set_config({"enabled": True})
+    await app._alerts_tick(now=1000)
+    phone = {"install_id": "install-0001"}
+
+    # Its card showing: a new start token changes nothing.
+    client.post("/api/app/devices", json={**phone, "activity_token": "e5" * 32})
+    client.post("/api/app/devices", json={**phone, "start_token": "c3" * 32})
+    await app._alerts_tick(now=1060)
+    assert starts == []
+
+    # The card gone; the same start token sent again asks for nothing.
+    client.post("/api/app/devices", json={**phone, "activity_token": ""})
+    client.post("/api/app/devices", json={**phone, "start_token": "c3" * 32})
+    await app._alerts_tick(now=1120)
+    assert starts == []
+
+    # A new one does.
+    client.post("/api/app/devices", json={**phone, "start_token": "d4" * 32})
+    await app._alerts_tick(now=1180)
+    assert starts == [1180]
+
+    # Swiped away this session: not even a new token brings it back.
+    client.post("/api/app/devices", json={**phone, "activity_gone": "dismissed"})
+    client.post("/api/app/devices", json={**phone, "start_token": "f6" * 32})
+    await app._alerts_tick(now=1240)
+    assert starts == [1180]
 
 
 async def test_morning_summary_is_sent_once_with_its_parts(client, app, monkeypatch):

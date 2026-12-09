@@ -93,8 +93,15 @@ services:
       JACKERY_CF_ACCESS_TEAM: "${JACKERY_CF_ACCESS_TEAM:-}"
       JACKERY_CF_ACCESS_AUD: "${JACKERY_CF_ACCESS_AUD:-}"
       JACKERY_CF_ACCESS_EMAILS: "${JACKERY_CF_ACCESS_EMAILS:-}"
+      # The iPhone app updates itself (app_update.py): every install link
+      # is built on this https address (the one behind Cloudflare Access,
+      # which lets /api/app/* through). Unset = no updates offered.
+      JACKERY_PUBLIC_URL: "${JACKERY_PUBLIC_URL:-}"
     volumes:
       - jackery-data:/data
+      # The app builds the app repo's scripts/publish.sh puts here over
+      # ssh; the monitor only reads them.
+      - ./app-builds:/app-builds:ro
     # No cap_add / security_opt anymore. The backup feature now uses
     # smbclient (pure userspace) instead of mount.cifs, so this
     # container can stay fully unprivileged. The previous SYS_ADMIN +
