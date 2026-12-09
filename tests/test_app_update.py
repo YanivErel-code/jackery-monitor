@@ -966,6 +966,22 @@ def test_a_path_without_its_slash_is_redirected_and_public(site):
     assert site.get("/api/app/updateX/abc").status_code == 401
 
 
+def test_once_the_public_address_goes_a_link_stops_working(site, monkeypatch):
+    """A link minted while the address was set: its page, manifest and IPA
+    answer only while the build is offered (problem none)."""
+    site.publish()
+    token = token_of(site.link(site.phone())["page_url"])
+    ipa = site.ipa_token(token)
+    assert site.get(f"/api/app/update/{token}/").status_code == 200
+    monkeypatch.setenv("JACKERY_PUBLIC_URL", "")
+    assert problem() == "no_public_address"
+    for path in (f"{token}/", f"{token}/manifest.plist", f"{ipa}/Jackery.ipa"):
+        r = site.get(f"/api/app/update/{path}")
+        assert (r.status_code, r.json()) == (404, NOT_FOUND), path
+    monkeypatch.setenv("JACKERY_PUBLIC_URL", PUBLIC)
+    assert site.get(f"/api/app/update/{ipa}/Jackery.ipa").status_code == 200
+
+
 # ---------------------------------------------------------------------------
 # Caps per link, limits for everyone
 # ---------------------------------------------------------------------------
