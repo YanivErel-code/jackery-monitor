@@ -1422,3 +1422,27 @@ def test_a_phone_cannot_set_its_build_by_registering(site):
     device = apns.devices()[ALEX]
     assert "app_build" not in device and "app_version" not in device
     assert "update_said" not in device
+
+
+def test_the_access_log_never_shows_a_links_token():
+    """uvicorn.access logs (client, method, path, http version, status): the
+    path of an install link is written without its token; other paths and
+    other records are left as they are."""
+    token = "A" * 62
+    f = app_update.RedactLinkTokens()
+
+    def record(args):
+        return logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                                 '%s - "%s %s HTTP/%s" %d', args, None)
+
+    for path in (f"/api/app/update/{token}/", f"/api/app/update/{token}/manifest.plist",
+                 f"/api/app/update/{token}/Jackery.ipa", f"/api/app/update/{token}/x?y=1"):
+        r = record(("10.0.0.2:5000", "GET", path, "1.1", 200))
+        assert f.filter(r) is True
+        assert token not in r.getMessage()
+        assert "/api/app/update/***" in r.getMessage()
+    for path in ("/api/app/update?build=7", "/api/app/summary", "/"):
+        r = record(("10.0.0.2:5000", "GET", path, "1.1", 200))
+        assert f.filter(r) is True and path in r.getMessage()
+    odd = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, "no args", None, None)
+    assert f.filter(odd) is True and odd.getMessage() == "no args"
