@@ -511,13 +511,17 @@ async def _send_to_all(field: str, payload: dict, *, push_type: str, priority: i
                                      push_type=push_type, priority=priority, collapse_id=collapse_id)
             if not ok and reason == "BadDeviceToken":
                 # Not a token of this service; it may be one of the other's
-                # (see OTHER_ENVIRONMENT). Dropped only if that one refuses
-                # it too.
+                # (see OTHER_ENVIRONMENT). Dropped if that one refuses it
+                # too, or refuses the key itself (a key for one service
+                # only can never deliver it); kept if it could not answer.
                 other = OTHER_ENVIRONMENT[environment]
-                ok, reason = await _post(client, config, other, token, payload,
-                                         push_type=push_type, priority=priority, collapse_id=collapse_id)
+                status: list[int] = []
+                ok, other_reason = await _post(client, config, other, token, payload, push_type=push_type,
+                                               priority=priority, collapse_id=collapse_id, status=status)
                 if ok:
                     _note_token_environment(install_id, field, token, other)
+                elif status != [403] and other_reason not in REFUSED_TOPIC_REASONS:
+                    reason = other_reason
             if ok:
                 delivered += 1
                 continue

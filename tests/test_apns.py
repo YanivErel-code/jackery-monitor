@@ -204,6 +204,50 @@ async def test_a_token_the_other_service_could_not_answer_for_is_kept(ready):
     assert device["start_token"] == TOKEN_B and "start_token_environment" not in device
 
 
+@pytest.mark.parametrize("refusal", [httpx.Response(403, json={"reason": "InvalidProviderToken"}),
+                                     httpx.Response(400, json={"reason": "TopicDisallowed"}),
+                                     httpx.Response(400, json={"reason": "BadTopic"})])
+async def test_a_token_whose_other_service_refuses_the_key_is_dropped(ready, refusal):
+    """A key for one service only can never deliver the other service's
+    token: keeping it would cost two refused requests every pass."""
+    seen, client = _capture([httpx.Response(400, json={"reason": "BadDeviceToken"}), refusal])
+    async with client:
+        error = await ready.live_start(CONTENT, device_name="x", alert=("a", "b"), now=1000, client=client)
+    assert "BadDeviceToken" in error and len(seen) == 2
+    assert ready.devices()["install-0001"]["start_token"] is None
+
+
+async def test_a_dropped_token_takes_its_note_with_it(ready):
+    found = ready.devices()
+    found["install-0001"]["start_token_environment"] = "development"
+    ready._save_devices(found)
+    seen, client = _capture([httpx.Response(410, json={"reason": "Unregistered"})])
+    async with client:
+        await ready.live_start(CONTENT, device_name="x", alert=("a", "b"), now=1000, client=client)
+    assert [r.url.host for r in seen] == ["api.sandbox.push.apple.com"]
+    device = ready.devices()["install-0001"]
+    assert device["start_token"] is None and "start_token_environment" not in device
+
+
+async def test_a_new_token_sent_during_the_retry_gets_no_note(ready):
+    """The phone sends a new token while the old one is being tried on the
+    other service: what Apple said about the old one is not the new one's."""
+    new, seen = "e5" * 32, []
+
+    def handler(request):
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(400, json={"reason": "BadDeviceToken"})
+        if len(seen) == 2:
+            ready.register_device("install-0001", {"start_token": new})
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await ready.live_start(CONTENT, device_name="x", alert=("a", "b"), now=1000, client=client) is None
+    device = ready.devices()["install-0001"]
+    assert device["start_token"] == new and "start_token_environment" not in device
+
+
 async def test_a_token_that_goes_back_to_its_phones_service_loses_the_note(ready):
     ready.register_device("install-0001", {"push_token": TOKEN_A})
     found = ready.devices()
