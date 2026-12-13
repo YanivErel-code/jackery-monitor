@@ -979,12 +979,117 @@ def test_diurnal_shape_shrinks_sparse_hours_toward_one():
     """An hour with very few samples stays close to 1.0 even if its raw
     ratio is extreme — shrinkage by sample count."""
     tz_off = 0
-    # Only 1 day, so each hour has just 1 sample. A 0.5 shade hour should
-    # be pulled strongly toward 1.0 by the PRIOR_STRENGTH=4 pseudo-count.
+    # Only 1 day, so each hour has just 1 sample: the one pseudo-sample at
+    # 1.0 counts as much as the reading, so a 0.5 shade hour lands half way.
     e, w = _solar_day(1_700_000_000, 3.0, {15: 0.5}, tz_off=tz_off, days=1)
     shape = forecaster.fit_diurnal_shape(e, w, k=3.0, utc_offset_seconds=tz_off)
-    # raw=0.5, n=1, prior=4 → (1*0.5 + 4*1.0)/5 = 0.9
-    assert 0.85 <= shape[15] <= 0.95, f"got {shape[15]}"
+    prior = forecaster.DIURNAL_SHAPE_PRIOR_STRENGTH
+    assert shape[15] == pytest.approx((0.5 + prior) / (1 + prior))
+    assert shape[15] >= 0.7, "one sample must not be taken at face value"
+
+
+def test_diurnal_shape_full_window_is_barely_pulled_toward_one():
+    """With a fortnight of agreeing samples the pull toward 1.0 is small.
+    At four pseudo-samples a true 0.4 could never be learned below 0.53."""
+    e, w = _solar_day(1_700_000_000, 3.0, {15: 0.4}, days=14)
+    shape = forecaster.fit_diurnal_shape(e, w, k=3.0)
+    assert 0.4 <= shape[15] <= 0.45, f"got {shape[15]}"
+
+
+def test_diurnal_shape_follows_a_shadow_that_moved_this_week():
+    """The afternoon shadow reached hour 14 four days ago. Ten older days
+    still read 1.0 there; the recent days must win, where a plain median
+    of the fourteen would stay at 1.0."""
+    e, w = _solar_day(1_700_000_000, 3.0, {}, days=14)
+    for row in e[10 * 24:]:
+        if (row["ts"] % 86400) // 3600 == 14:
+            row["solar_w"] *= 0.4
+    shape = forecaster.fit_diurnal_shape(e, w, k=3.0)
+    assert shape[14] <= 0.5, f"got {shape[14]}"
+    assert shape[13] == pytest.approx(1.0), "the hour before the shadow is untouched"
+
+
+def test_diurnal_shape_old_days_still_decide_when_recent_ones_disagree_alone():
+    """One odd reading yesterday does not overturn a steady fortnight."""
+    e, w = _solar_day(1_700_000_000, 3.0, {}, days=14)
+    for row in e[13 * 24:]:
+        if (row["ts"] % 86400) // 3600 == 14:
+            row["solar_w"] *= 0.4
+    shape = forecaster.fit_diurnal_shape(e, w, k=3.0)
+    assert shape[14] >= 0.95, f"got {shape[14]}"
+
+
+def _split_weather(weather, overcast_days):
+    """Give the rows a direct/diffuse split: clear days are mostly direct
+    beam, the listed days are all diffuse. The blended irradiance equals
+    the row's GHI so production figures stay as _solar_day made them."""
+    out = []
+    for index, row in enumerate(weather):
+        ghi = row["ghi_w_m2"]
+        overcast = index // 24 in overcast_days
+        direct = 0.0 if overcast else 0.85 * ghi
+        out.append({**row, "direct_w_m2": direct, "diffuse_w_m2": ghi - direct,
+                    "cloud_cover_pct": 100 if overcast else 0, "solar_irradiance_w_m2": ghi})
+    return out
+
+
+def test_diurnal_shape_learns_shade_from_clear_hours_not_overcast_ones():
+    """A shadow blocks the direct beam, so under cloud the shaded hour
+    reads near 1.0. With overcast days in the majority a plain median
+    takes their reading; weighted by direct sun, the clear days decide."""
+    overcast = {0, 2, 4, 6, 8, 10, 12, 13}
+    e, w = _solar_day(1_700_000_000, 3.0, {}, days=14)
+    for index, row in enumerate(e):
+        if index // 24 not in overcast and (row["ts"] % 86400) // 3600 == 14:
+            row["solar_w"] *= 0.4
+    shape = forecaster.fit_diurnal_shape(e, _split_weather(w, overcast), k=3.0)
+    assert shape[14] <= 0.5, f"got {shape[14]}"
+
+
+def test_diurnal_shape_overcast_fortnight_still_learns():
+    """No clear hour at all: the overcast readings are all there is, and
+    they are used (as a median, the two odd old days losing) rather than
+    leaving the hour at 1.0."""
+    e, w = _solar_day(1_700_000_000, 3.0, {14: 0.6}, days=14)
+    for row in e[:2 * 24]:
+        if (row["ts"] % 86400) // 3600 == 14:
+            row["solar_w"] /= 3
+    shape = forecaster.fit_diurnal_shape(e, _split_weather(w, set(range(14))), k=3.0)
+    assert shape[14] == pytest.approx((14 * 0.6 + forecaster.DIURNAL_SHAPE_PRIOR_STRENGTH)
+                                      / (14 + forecaster.DIURNAL_SHAPE_PRIOR_STRENGTH))
+
+
+def test_diurnal_shape_learns_the_last_dim_hour_of_the_day():
+    """A winter day's last hour has 30 W/m2 of light and makes a third of
+    what the coefficient says. Under the old 50 W/m2 floor it never had a
+    sample and was forecast at the full figure every day."""
+    energy, weather = [], []
+    for day in range(14):
+        ts = 1_699_920_000 + day * 86400 + 16 * 3600
+        energy.append({"ts": ts, "solar_w": 3.0 * 30.0 * 0.35, "battery_pct": 50})
+        weather.append({"ts": ts + 3600, "ghi_w_m2": 30.0, "cloud_cover_pct": 0})
+    shape = forecaster.fit_diurnal_shape(energy, weather, k=3.0)
+    assert shape[16] <= 0.45, f"got {shape[16]}"
+
+
+def test_diurnal_shape_ignores_night_noise():
+    energy = [{"ts": 1_699_920_000 + 3 * 3600, "solar_w": 4.0, "battery_pct": 50}]
+    weather = [{"ts": 1_699_920_000 + 4 * 3600, "ghi_w_m2": 2.0, "cloud_cover_pct": 0}]
+    assert forecaster.fit_diurnal_shape(energy, weather, k=3.0)[3] == 1.0
+
+
+@pytest.mark.parametrize(("values", "expected"), [
+    ([0.2, 0.4, 0.9], 0.4),
+    ([0.2, 0.4, 0.6, 0.9], 0.5),
+    ([0.7], 0.7),
+])
+def test_weighted_median_with_equal_weights_is_the_ordinary_median(values, expected):
+    assert forecaster._weighted_median([(v, 0.3) for v in values]) == pytest.approx(expected)
+
+
+def test_weighted_median_follows_the_weight():
+    assert forecaster._weighted_median([(1.0, 1.0), (1.0, 1.0), (1.0, 1.0), (0.4, 10.0)]) == 0.4
+    assert forecaster._weighted_median([(0.4, 1.0), (1.0, 1.0), (1.0, 1.0)]) == 1.0
 
 
 # ---------- Charge ceiling ----------
