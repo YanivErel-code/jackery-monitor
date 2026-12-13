@@ -75,6 +75,11 @@ PRODUCTION_CHECK_TIMEOUT_S = 20.0
 REFUSED_TOPIC_REASONS = {"TopicDisallowed", "BadTopic"}
 BOTH_HOSTS_REFUSED = "the key is refused on both hosts"
 TOKEN_FIELDS = ("push_token", "start_token", "activity_token", "widget_token")
+# A token Apple took only on the other push service than its phone's
+# `environment`: that service, under "<field>_environment". iOS 27.3 handed
+# a published (production) copy of the app a test-service Live Activity
+# start token, while its alert token was production (2026-12).
+OTHER_ENVIRONMENT = {"production": "development", "development": "production"}
 # What a phone reports about itself on its update check (app_update.py).
 APP_BUILD_RE = re.compile(r"[0-9]{1,14}")
 APP_VERSION_RE = re.compile(r"[0-9A-Za-z.\-]{1,20}")
@@ -243,6 +248,9 @@ def _register(install_id: str, patch: dict[str, Any], now: float | None) -> dict
         # old token sent again with the new environment is not kept.
         if moved and (field not in patch or device.get(field) == stored.get(field)):
             device[field] = None
+        # Which service took a token is known only for that token.
+        if moved or device.get(field) != stored.get(field):
+            device.pop(_environment_key(field), None)
     device["updated_ts"] = time.time() if now is None else now
     # A card the monitor ended itself also reports as dismissed; that is not the owner's doing.
     if patch.get("activity_gone") == "dismissed" and device["updated_ts"] - device.get("ended_ts", 0) > ENDED_REPORT_WINDOW_S:
@@ -343,13 +351,43 @@ def remove_device(install_id: str) -> bool:
     return True
 
 
+def _environment_key(field: str) -> str:
+    return f"{field}_environment"
+
+
+def token_environment(device: dict, field: str) -> str:
+    """The push service this phone's `field` token goes to: the one Apple
+    took it on, else the phone's own."""
+    home = device.get("environment") or "production"
+    found = device.get(_environment_key(field))
+    return found if found in HOSTS else home
+
+
 def _forget_token(install_id: str, field: str, token: str) -> None:
     with _devices_lock:
         found = devices()
         device = found.get(install_id)
         if device and device.get(field) == token:
             device[field] = None
+            device.pop(_environment_key(field), None)
             _save_devices(found)
+
+
+def _note_token_environment(install_id: str, field: str, token: str, environment: str) -> None:
+    """Apple took this token on `environment`: send it there from now on
+    (kept only while the phone still has this token)."""
+    with _devices_lock:
+        found = devices()
+        device = found.get(install_id)
+        if not device or device.get(field) != token:
+            return
+        key = _environment_key(field)
+        if environment == (device.get("environment") or "production"):
+            device.pop(key, None)
+        else:
+            device[key] = environment
+        _save_devices(found)
+    log.info("%s for %s goes to the %s push service", field, device.get("name"), environment)
 
 
 def clear_activity_tokens(*, ended_ts: float | None = None) -> None:
@@ -362,6 +400,7 @@ def clear_activity_tokens(*, ended_ts: float | None = None) -> None:
                 if ended_ts is not None and device.get("activity_token"):
                     device["ended_ts"] = ended_ts
                 device["activity_token"] = None
+                device.pop(_environment_key("activity_token"), None)
             _save_devices(found)
 
 
@@ -466,9 +505,19 @@ async def _send_to_all(field: str, payload: dict, *, push_type: str, priority: i
     delivered, reasons = 0, []
     try:
         for install_id, device in targets:
-            ok, reason = await _post(client, config, device.get("environment") or "production",
-                                     device[field], payload, push_type=push_type,
-                                     priority=priority, collapse_id=collapse_id)
+            token = device[field]
+            environment = token_environment(device, field)
+            ok, reason = await _post(client, config, environment, token, payload,
+                                     push_type=push_type, priority=priority, collapse_id=collapse_id)
+            if not ok and reason == "BadDeviceToken":
+                # Not a token of this service; it may be one of the other's
+                # (see OTHER_ENVIRONMENT). Dropped only if that one refuses
+                # it too.
+                other = OTHER_ENVIRONMENT[environment]
+                ok, reason = await _post(client, config, other, token, payload,
+                                         push_type=push_type, priority=priority, collapse_id=collapse_id)
+                if ok:
+                    _note_token_environment(install_id, field, token, other)
             if ok:
                 delivered += 1
                 continue

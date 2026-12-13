@@ -152,10 +152,88 @@ async def test_a_dead_token_is_dropped_and_other_failures_are_kept(ready):
 
 async def test_one_phone_accepting_counts_as_delivered(ready):
     ready.register_device("install-0002", {"push_token": "c3" * 32})
+    bad = {"reason": "BadDeviceToken"}
+    seen, client = _capture([httpx.Response(400, json=bad), httpx.Response(400, json=bad), httpx.Response(200)])
+    async with client:
+        assert await ready.send_alert("t", "m", client=client) is None
+    # the first phone's token was tried on both services, then dropped
+    assert [r.url.host for r in seen] == ["api.push.apple.com", "api.sandbox.push.apple.com",
+                                          "api.push.apple.com"]
+    assert ready.devices()["install-0001"]["push_token"] is None
+
+
+# ---- a token of the other push service ---------------------------------
+
+async def test_a_token_of_the_other_service_is_used_there(ready):
+    """iOS 27.3 gave a published copy (production) a test-service Live
+    Activity start token: Apple refuses it on production and takes it on
+    the sandbox. It is sent there, and from then on straight there."""
+    seen, client = _capture([httpx.Response(400, json={"reason": "BadDeviceToken"}), httpx.Response(200)])
+    async with client:
+        assert await ready.live_start(CONTENT, device_name="Explorer", alert=("Charging", "x"),
+                                      now=1000, client=client) is None
+        device = ready.devices()["install-0001"]
+        assert device["start_token"] == TOKEN_B and device["start_token_environment"] == "development"
+        assert [r.url.host for r in seen] == ["api.push.apple.com", "api.sandbox.push.apple.com"]
+        assert all(str(r.url).endswith(TOKEN_B) for r in seen)
+        assert await ready.live_start(CONTENT, device_name="Explorer", alert=("Charging", "x"),
+                                      now=1060, client=client) is None
+        assert [r.url.host for r in seen[2:]] == ["api.sandbox.push.apple.com"]
+        # the phone's other tokens still go to its own service
+        assert await ready.send_alert("t", "m", client=client) is None
+        assert seen[-1].url.host == "api.push.apple.com" and str(seen[-1].url).endswith(TOKEN_A)
+
+
+async def test_a_token_both_services_refuse_is_dropped(ready):
+    bad = {"reason": "BadDeviceToken"}
+    seen, client = _capture([httpx.Response(400, json=bad), httpx.Response(400, json=bad)])
+    async with client:
+        error = await ready.live_start(CONTENT, device_name="x", alert=("a", "b"), now=1000, client=client)
+    assert "BadDeviceToken" in error and len(seen) == 2
+    device = ready.devices()["install-0001"]
+    assert device["start_token"] is None and "start_token_environment" not in device
+
+
+async def test_a_token_the_other_service_could_not_answer_for_is_kept(ready):
+    seen, client = _capture([httpx.Response(400, json={"reason": "BadDeviceToken"}),
+                             httpx.Response(500, json={"reason": "InternalServerError"})])
+    async with client:
+        error = await ready.live_start(CONTENT, device_name="x", alert=("a", "b"), now=1000, client=client)
+    assert "InternalServerError" in error
+    device = ready.devices()["install-0001"]
+    assert device["start_token"] == TOKEN_B and "start_token_environment" not in device
+
+
+async def test_a_token_that_goes_back_to_its_phones_service_loses_the_note(ready):
+    ready.register_device("install-0001", {"push_token": TOKEN_A})
+    found = ready.devices()
+    found["install-0001"]["push_token_environment"] = "development"
+    ready._save_devices(found)
     seen, client = _capture([httpx.Response(400, json={"reason": "BadDeviceToken"}), httpx.Response(200)])
     async with client:
         assert await ready.send_alert("t", "m", client=client) is None
-    assert len(seen) == 2
+    assert [r.url.host for r in seen] == ["api.sandbox.push.apple.com", "api.push.apple.com"]
+    device = ready.devices()["install-0001"]
+    assert device["push_token"] == TOKEN_A and "push_token_environment" not in device
+
+
+def test_the_note_goes_with_its_token(ready):
+    found = ready.devices()
+    found["install-0001"].update({"start_token_environment": "development", "push_token_environment": "development",
+                                  "activity_token": "d4" * 40, "activity_token_environment": "development"})
+    ready._save_devices(found)
+    # The same token sent again keeps it; a new token does not.
+    ready.register_device("install-0001", {"start_token": TOKEN_B, "push_token": "c3" * 32})
+    device = ready.devices()["install-0001"]
+    assert device["start_token_environment"] == "development" and "push_token_environment" not in device
+    assert ready.token_environment(device, "start_token") == "development"
+    assert ready.token_environment(device, "push_token") == "production"
+    # A new card's tokens are new.
+    ready.clear_activity_tokens()
+    assert "activity_token_environment" not in ready.devices()["install-0001"]
+    # Moving to the other service starts over.
+    ready.register_device("install-0001", {"environment": "development", "start_token": "f6" * 32})
+    assert "start_token_environment" not in ready.devices()["install-0001"]
 
 
 async def test_nothing_is_sent_without_a_key_or_a_phone(apns):
