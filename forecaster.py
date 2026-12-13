@@ -715,6 +715,11 @@ def fit_diurnal_shape(
             continue
         h = (ts // 3600) * 3600
         newest = max(newest, h)
+        # The hour still running holds a few minutes of readings set against
+        # a whole hour of sunlight. It would be the newest sample, and so
+        # the heaviest.
+        if not row.get("history_complete", True):
+            continue
         sol = float(row.get("solar_w") or 0)
         if sol > by_hour_solar.get(h, 0.0):
             by_hour_solar[h] = sol

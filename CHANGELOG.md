@@ -87,6 +87,11 @@ limitations still apply; a major version is not a hardware safety guarantee.
   different build.
 
 ### Fixed
+- Solar forecast: the hour-of-day shape now follows a shadow that moves with
+  the season. Each hour's factor weighs recent days and clear hours more, is
+  pulled less toward 1.0, covers the dim first and last hour of the day, and
+  leaves out the hour still running. On clear December days the afternoon
+  forecast had been running about 80% high.
 - Two lock-screen cards could show at once: a finished card lingers for 15
   minutes, and a new one could start within that time (charging stops,
   then the washer starts a hold). A new card now removes the lingering

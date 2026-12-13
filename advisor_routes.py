@@ -383,6 +383,49 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-13T22:30:00+00:00",
+            "subsystem": "forecaster",
+            "summary": (
+                "SOLAR HOUR-OF-DAY SHAPE (model.diurnal_shape) is fitted "
+                "differently. Each local hour's factor is still a median of "
+                "measured / (k * irradiance) over the 14-day history, but a "
+                "weighted one: a sample's weight halves every 4 days of age "
+                "and scales with the share of its irradiance that was direct "
+                "sun (direct / (direct + solar_diffuse_ratio * diffuse), "
+                "floor 0.05). The pull toward 1.0 is 1 pseudo-sample (was "
+                "4), hours down to 10 W/m2 are learned (was 50, so the last "
+                "daylight hour of a winter day stayed at 1.0), and the hour "
+                "still running is left out. Why: on the clear days "
+                "2026-12-05..12 the 08:00 forecast was 2-9% high (+0.7 "
+                "kWh/day), all of it from 14:00 local (1.55 kWh forecast vs "
+                "0.87 actual for 14:00-17:00). The afternoon shadow arrives "
+                "about an hour earlier than in early November and the old "
+                "factors trailed it (14h 0.81 used vs 0.50 measured, 15h "
+                "0.59 vs 0.29, 16h 1.00 vs 0.36). Snapshots before this "
+                "deploy carry the old factors; do not read their afternoon "
+                "solar as the model's current behaviour. Replayed over "
+                "2026-05-12..12-12 with the weather as later recorded, the "
+                "hourly solar miss fell from 14.1% to 12.7% of production "
+                "and no month got worse. NOT changed: cloudy days. Since the "
+                "ECMWF switch the non-clear days missed by -1%, -74%, +40%, "
+                "+63%, +33%, +40% (2026-11-28..12-04). The conversion is "
+                "right when the irradiance is (measured / model 0.99 on "
+                "clear hours); the weather input is what misses. "
+                "weather_observations cannot arbitrate: it is the same "
+                "service's first value for the hour, not a measurement. The "
+                "same-day correction's battery gate (system and main unit "
+                "<= 70%) was replayed with looser limits over 30 days and "
+                "left alone (10 forecasts better, 3 worse, total error "
+                "unchanged). Also measured, in minute data over 28 "
+                "full-battery days (May-October): solar input is not "
+                "tapered as the battery fills. It stayed at the clear-day "
+                "level until the units read 100 and then fell to zero "
+                "within about two minutes; a main unit at 99% with packs "
+                "below full took full power. A low solar hour at main 99% "
+                "is cloud, not a full battery."
+            ),
+        },
+        {
             "ts_iso": "2026-12-05T08:30:00+00:00",
             "subsystem": "smart_charge/solar_charge",
             "summary": (

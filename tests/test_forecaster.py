@@ -1019,6 +1019,21 @@ def test_diurnal_shape_old_days_still_decide_when_recent_ones_disagree_alone():
     assert shape[14] >= 0.95, f"got {shape[14]}"
 
 
+def test_diurnal_shape_leaves_out_the_hour_still_running():
+    """A few minutes into the 14:00 hour its row holds a fraction of the
+    hour. It is the newest sample and would weigh the most: with the three
+    days before it reading low, it would tip the factor."""
+    e, w = _solar_day(1_700_000_000, 3.0, {}, days=14)
+    at_14 = [row for row in e if (row["ts"] % 86400) // 3600 == 14]
+    del e[e.index(at_14[13]) + 1:]
+    for row in at_14[10:13]:
+        row["solar_w"] *= 0.5
+    at_14[13].update(solar_w=at_14[13]["solar_w"] * 0.2, history_complete=False)
+    assert forecaster.fit_diurnal_shape(e, w, k=3.0)[14] >= 0.9
+    at_14[13]["history_complete"] = True
+    assert forecaster.fit_diurnal_shape(e, w, k=3.0)[14] <= 0.6, "a finished hour counts"
+
+
 def _split_weather(weather, overcast_days):
     """Give the rows a direct/diffuse split: clear days are mostly direct
     beam, the listed days are all diffuse. The blended irradiance equals
