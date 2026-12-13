@@ -976,8 +976,8 @@ def test_diurnal_shape_learns_afternoon_shade():
 
 
 def test_diurnal_shape_shrinks_sparse_hours_toward_one():
-    """An hour with very few samples stays close to 1.0 even if its raw
-    ratio is extreme — shrinkage by sample count."""
+    """One sample moves the factor half way to its reading, not all the
+    way — shrinkage by sample count."""
     tz_off = 0
     # Only 1 day, so each hour has just 1 sample: the one pseudo-sample at
     # 1.0 counts as much as the reading, so a 0.5 shade hour lands half way.
@@ -1032,6 +1032,27 @@ def test_diurnal_shape_leaves_out_the_hour_still_running():
     assert forecaster.fit_diurnal_shape(e, w, k=3.0)[14] >= 0.9
     at_14[13]["history_complete"] = True
     assert forecaster.fit_diurnal_shape(e, w, k=3.0)[14] <= 0.6, "a finished hour counts"
+
+
+@pytest.mark.parametrize("scale", [6.0, 0.04])
+def test_diurnal_shape_drops_readings_outside_the_ratio_clamp(scale):
+    """A reading over 5x or under 0.05x the model is not shade. It is no
+    sample at all, so with nothing else to go on the hour stays at 1.0."""
+    e, w = _solar_day(1_700_000_000, 3.0, {14: scale}, days=1)
+    shape = forecaster.fit_diurnal_shape(e, w, k=3.0)
+    assert shape[14] == 1.0
+    assert shape[13] == pytest.approx(1.0)
+
+
+def test_direct_share_is_measured_against_the_model_irradiance():
+    """direct / (direct + ratio * diffuse): the figure k multiplies, not GHI."""
+    row = {"ghi_w_m2": 400.0, "direct_w_m2": 100.0, "diffuse_w_m2": 300.0}
+    assert forecaster._direct_share(row, 100.0 + 0.5 * 300.0) == pytest.approx(0.4)
+    assert forecaster._direct_share({**row, "direct_w_m2": 0.0}, 150.0) == forecaster.DIURNAL_MIN_DIRECT_SHARE
+
+
+def test_direct_share_of_a_row_without_the_split_is_one():
+    assert forecaster._direct_share({"ghi_w_m2": 400.0}, 400.0) == 1.0
 
 
 def _split_weather(weather, overcast_days):
@@ -2224,6 +2245,43 @@ def test_a_day_running_sunnier_than_forecast_lifts_today_only(monkeypatch):
     assert result['forecast'][0]['solar_w'] == pytest.approx(400 + 0.8 * 1400)
     assert result['forecast'][1]['solar_w'] == 400
     assert result['solar_intraday_calibration']['reason'] == 'severe_site_surplus'
+
+
+@pytest.mark.parametrize("made_today, direct_today, reason", [
+    (0.45, 600, 'severe_site_shortfall'),     # fog on a day forecast clear
+    (2.0, 250, 'severe_site_surplus'),        # far sunnier than forecast
+])
+def test_same_day_checks_are_not_blunted_by_the_hours_they_check(monkeypatch, made_today, direct_today, reason):
+    """After an overcast fortnight today's finished hours are the only
+    direct-sun samples, so they set their own hour-of-day factors. Held
+    against those factors they would look normal and the rest of the day
+    would stay as forecast."""
+    k, day0 = 3.0, 1_790_000_000 // 86400 * 86400
+    history, weather = [], []
+    for day in range(14):
+        today = day == 13
+        for hod in range(24):
+            ts = day0 + day * 86400 + hod * 3600
+            bell = max(0.0, 1 - ((hod - 12) / 5.0) ** 2) if 7 <= hod <= 17 else 0.0
+            direct, diffuse = (direct_today * bell, 80 * bell) if today else (0.0, 200 * bell)
+            weather.append({"ts": ts + 3600, "ghi_w_m2": direct + diffuse, "direct_w_m2": direct,
+                            "diffuse_w_m2": diffuse, "cloud_cover_pct": 0 if today else 100})
+            if today and hod >= 12:
+                continue
+            made = k * (direct + diffuse) * (made_today if today else 1.0)
+            history.append({"ts": ts, "solar_w": made, "solar_wh": made, "output_w": 100,
+                            "history_complete": True, "system_soc": 40, "battery_pct": 40, "ac_input_w": 0,
+                            "soc_source_known_buckets": 60, "soc_source_ts_min": ts + 30,
+                            "soc_source_ts_max": ts + 3570})
+    now = day0 + 13 * 86400 + 12 * 3600 + 300
+    monkeypatch.setattr(forecaster, 'fit_solar_coefficient', lambda *a: (k, 10))
+    monkeypatch.setattr(forecaster, 'fit_solar_split', lambda *a: None)
+    result = forecaster.build_forecast(history, weather, 40, 30240, now_ts=now)
+    learned = result['diurnal_shape']['11']
+    assert abs(learned - made_today) < 0.1, "the forecast's own factors do learn from today"
+    assert result['solar_intraday_calibration']['reason'] == reason
+    if reason == 'severe_site_shortfall':
+        assert result['solar_intraday_calibration']['scale'] == pytest.approx(0.55)
 
 
 def _one_hour(solar_w, **extra):
