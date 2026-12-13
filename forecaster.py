@@ -178,15 +178,33 @@ CLEAR_SKY_MAX_CLOUD_PCT = 30.0
 # afternoon roof/tree shade, east/west panel azimuth, a horizon
 # obstruction. fit_diurnal_shape learns a per-local-hour multiplicative
 # factor s_h on top of k: predicted_solar = k * GHI * s_h. Each hour's
-# factor is the MEDIAN of observed_solar / (k*GHI), shrunk toward 1.0 by
-# sample count so sparse hours stay neutral. Cloud cancels in the ratio
-# (both observed and GHI scale with it) so the factor isolates geometry,
-# not weather. A fresh install with no history gets all-1.0 factors —
-# identical to the pure k*GHI behavior. Nothing site-specific is
-# hardcoded; the shape is entirely learned per device.
-DIURNAL_SHAPE_PRIOR_STRENGTH = 4.0   # pseudo-samples pulling each hour toward 1.0
-DIURNAL_MIN_GHI = 50.0               # only learn from real daylight hours
+# factor is a weighted MEDIAN of observed_solar / (k*GHI), shrunk a
+# little toward 1.0 so a single reading is taken only half way.
+# A fresh install with no history gets all-1.0 factors — identical to
+# the pure k*GHI behavior. Nothing site-specific is hardcoded; the shape
+# is entirely learned per device.
+#
+# The samples do not count equally (2026-12: a plain 14-day median left
+# clear December afternoons 77% over-forecast):
+#   - A shadow's hour moves with the season, so a recent day says more
+#     than one from two weeks ago. Weight halves every HALF_LIFE days.
+#   - Cloud does NOT cancel in the ratio. A shadow blocks the direct
+#     beam, not skylight, so a shaded hour reads higher under cloud than
+#     in clear sun, and under cloud the weather service's figure for the
+#     site is itself unreliable. Each sample counts by the share of its
+#     light that came straight from the sun. The share is the service's
+#     own: an hour it called sunny that was overcast still counts in
+#     full and reads like shade until the next clear day replaces it.
+# The pull toward 1.0 is one pseudo-sample: with a full window it moves
+# the factor by under 7% of its distance from 1.0 (at four it was 22%,
+# for ever, since the window never holds more than 14 samples). Dawn
+# and dusk hours are learned too; at the old 50 W/m2 floor the last
+# daylight hour of a winter day never had a sample and stayed at 1.0.
+DIURNAL_SHAPE_PRIOR_STRENGTH = 1.0   # pseudo-samples pulling each hour toward 1.0
+DIURNAL_MIN_GHI = 10.0               # below this the ratio is night-time noise
 DIURNAL_RATIO_CLAMP = (0.05, 5.0)    # drop non-physical per-sample ratios (broken-cloud max-vs-mean spikes)
+DIURNAL_HALF_LIFE_DAYS = 4.0         # a sample this old counts half as much as a fresh one
+DIURNAL_MIN_DIRECT_SHARE = 0.05      # an overcast hour still counts a little
 
 # Direct/diffuse solar model. GHI is sunlight on flat ground. Tilted
 # panels under a low sun collect far more from the direct beam than flat
@@ -628,6 +646,32 @@ def fit_solar_split(
     return k, max(lo, min(hi, diffuse_k / k)), len(pairs)
 
 
+def _weighted_median(pairs: list[tuple[float, float]]) -> float:
+    """Median of (value, weight) pairs. With equal weights it is the
+    ordinary median, the mean of the two middle values included."""
+    pairs = sorted(pairs)
+    half = sum(weight for _, weight in pairs) / 2.0
+    running = 0.0
+    for index, (value, weight) in enumerate(pairs):
+        running += weight
+        if math.isclose(running, half, rel_tol=1e-9) and index + 1 < len(pairs):
+            return (value + pairs[index + 1][0]) / 2.0
+        if running > half:
+            return value
+    return pairs[-1][0]
+
+
+def _direct_share(w: dict[str, Any], irradiance: float) -> float:
+    """How much of an hour's sunlight figure came straight from the sun
+    (0.05..1), measured against the figure k multiplies: the blended
+    irradiance on the direct/diffuse model, GHI on the single
+    coefficient. A row stored without the split counts in full."""
+    direct = w.get("direct_w_m2")
+    if direct is None or irradiance <= 0:
+        return 1.0
+    return max(DIURNAL_MIN_DIRECT_SHARE, min(1.0, float(direct) / irradiance))
+
+
 def fit_diurnal_shape(
     energy_history: list[dict[str, Any]],
     weather_hourly: list[dict[str, Any]],
@@ -644,16 +688,20 @@ def fit_diurnal_shape(
     default to 1.0, so a fresh install reproduces the pure ``k*GHI``
     behavior exactly — nothing site-specific is baked in.
 
-    Each hour's factor is the MEDIAN of ``observed_solar / (k*GHI)`` over
-    the history, shrunk toward 1.0 by the sample count so sparse hours
-    stay conservative::
+    Each hour's factor is the weighted MEDIAN of ``observed_solar /
+    (k*GHI)`` over the history, shrunk toward 1.0 by the sample count so
+    an hour with one or two samples stays conservative::
 
         factor_h = (n_h * median_h + PRIOR) / (n_h + PRIOR)
 
-    Median (not mean) ignores broken-cloud spikes where the per-hour MAX
-    solar is paired with a per-hour MEAN GHI. Cloud cancels in the ratio
-    (numerator and denominator both scale with it) so the factor reflects
-    geometry, not weather. ``k <= 0`` (no panels detected) → all 1.0.
+    A sample's weight halves every ``DIURNAL_HALF_LIFE_DAYS`` of age
+    (counted from the newest history hour, so the fit needs no clock) and
+    scales with the share of its light that was direct sun: a shadow
+    moves with the season, and it blocks the beam rather than skylight,
+    so recent clear hours are the ones that describe it. Median (not
+    mean) ignores broken-cloud spikes where the per-hour MAX solar is
+    paired with a per-hour MEAN GHI. ``k <= 0`` (no panels detected) →
+    all 1.0.
 
     `utc_offset_seconds` buckets history into the device's LOCAL hour of
     day; the same offset is used when the forecast applies the factor, so
@@ -663,16 +711,24 @@ def fit_diurnal_shape(
         return shape
     # Per-hour MAX solar, consistent with fit_solar_coefficient's basis.
     by_hour_solar: dict[int, float] = {}
+    newest = 0
     for row in energy_history:
         ts = int(row.get("ts") or 0)
         if ts <= 0:
             continue
         h = (ts // 3600) * 3600
+        newest = max(newest, h)
+        # An hour without a full set of minute readings is left out. The
+        # one that matters is the hour still running: a few minutes of
+        # readings set against a whole hour of sunlight, and as the newest
+        # sample the heaviest.
+        if not row.get("history_complete", True):
+            continue
         sol = float(row.get("solar_w") or 0)
         if sol > by_hour_solar.get(h, 0.0):
             by_hour_solar[h] = sol
     lo, hi = DIURNAL_RATIO_CLAMP
-    ratios: dict[int, list[float]] = {}
+    samples: dict[int, list[tuple[float, float]]] = {}
     for w in weather_hourly:
         h = (int(w.get("ts") or 0) // 3600) * 3600 - 3600
         ghi = solar_irradiance(w)
@@ -687,13 +743,13 @@ def fit_diurnal_shape(
         ratio = sol / predicted
         if ratio < lo or ratio > hi:
             continue
+        age_days = max(0.0, (newest - h) / 86400.0)
+        weight = 0.5 ** (age_days / DIURNAL_HALF_LIFE_DAYS) * _direct_share(w, ghi)
         lhod = ((h + int(utc_offset_seconds)) % 86400) // 3600
-        ratios.setdefault(lhod, []).append(ratio)
-    for lhod, rs in ratios.items():
-        rs.sort()
-        n = len(rs)
-        median = rs[n // 2] if n % 2 else (rs[n // 2 - 1] + rs[n // 2]) / 2.0
-        shape[lhod] = ((n * median + DIURNAL_SHAPE_PRIOR_STRENGTH)
+        samples.setdefault(lhod, []).append((ratio, weight))
+    for lhod, pairs in samples.items():
+        n = len(pairs)
+        shape[lhod] = ((n * _weighted_median(pairs) + DIURNAL_SHAPE_PRIOR_STRENGTH)
                        / (n + DIURNAL_SHAPE_PRIOR_STRENGTH))
     return shape
 
@@ -2463,14 +2519,23 @@ def build_forecast(
     # curve (e.g. afternoon shade) as history accumulates.
     diurnal_shape = fit_diurnal_shape(energy_history, weather_hourly, k,
                                       utc_offset_seconds=utc_offset_seconds)
+    # The same-day checks hold today's finished hours against the model, so
+    # they get factors learned without those hours. An hour's own reading is
+    # the newest and heaviest sample of its factor: a model that has already
+    # absorbed the hour cannot be surprised by it. The hours still ahead
+    # have no reading today, so their factors are the same in both.
+    today_start = (cutoff + utc_offset_seconds) // 86400 * 86400 - utc_offset_seconds
+    shape_before_today = fit_diurnal_shape(
+        [row for row in energy_history if int(row.get("ts") or 0) < today_start],
+        weather_hourly, k, utc_offset_seconds=utc_offset_seconds)
     solar_intraday = fit_intraday_solar_scale(
-        energy_history, weather_hourly, k, diurnal_shape,
+        energy_history, weather_hourly, k, shape_before_today,
         now_ts=now_ts, utc_offset_seconds=utc_offset_seconds,
     )
     # Far sunnier than the weather said: that replaces the ordinary same-day
     # adjustment, which is capped at +20% and ignores hours this far out.
     solar_surplus = fit_intraday_solar_surplus(
-        energy_history, weather_hourly, k, diurnal_shape,
+        energy_history, weather_hourly, k, shape_before_today,
         now_ts=now_ts, utc_offset_seconds=utc_offset_seconds,
     )
     if solar_surplus:
