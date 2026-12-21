@@ -116,12 +116,86 @@ async def test_blend_is_the_mean_where_both_models_have_the_hour(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_each_stored_hour_records_its_source(monkeypatch):
-    times = _hours(4)
-    _setup(monkeypatch, lambda p: _ifs(times) if p.get("models") == IFS else _nbm(times))
+    # one past hour, then future hours: NBM covers the first two of those
+    times = _hours(4, int(time.time()) // 3600 * 3600)
+    nbm = _payload(times, [200.0, 300.0, 400.0, None], [100.0, 150.0, 300.0, None],
+                   [100.0, 150.0, 100.0, None], [0.0, 20.0, 30.0, 40.0])
+    _setup(monkeypatch, lambda p: _ifs(times) if p.get("models") == IFS else nbm)
     await weather_client.fetch_irradiance(37.0, -122.0)
+    past = {r["ts"]: r["model"] for r in _Stored.observations}
+    future = {r["ts"]: r["model"] for r in _Stored.forecast}
+    assert past == {times[0]: f"{IFS}+{NBM}"}
+    assert future == {times[1]: f"{IFS}+{NBM}", times[2]: f"{IFS}+{NBM}", times[3]: IFS}
+
+
+@pytest.mark.asyncio
+async def test_with_three_models_each_hour_names_only_the_models_in_it(monkeypatch):
+    times = _hours(4)
+    third = _payload(times, [100.0, None, None, None], [50.0, None, None, None],
+                     [50.0, None, None, None], [0.0, 0.0, 0.0, 0.0])
+    _setup(monkeypatch, lambda p: {IFS: _ifs(times), NBM: _nbm(times)}.get(p.get("models"), third),
+           models=f"{IFS},{NBM},third")
+    out = await weather_client.fetch_irradiance(37.0, -122.0)
+    assert out["model"] == f"{IFS}+{NBM}+third"
+    assert [r["ghi_w_m2"] for r in out["hourly"]][:2] == [pytest.approx(700.0 / 3), 400.0]
     stored = {r["ts"]: r["model"] for r in _Stored.observations + _Stored.forecast}
-    assert stored == {times[0]: f"{IFS}+{NBM}", times[1]: f"{IFS}+{NBM}", times[2]: IFS, times[3]: IFS}
-    assert _Stored.observations and _Stored.forecast     # both the past and the future were stored
+    assert stored == {times[0]: f"{IFS}+{NBM}+third", times[1]: f"{IFS}+{NBM}", times[2]: IFS, times[3]: IFS}
+
+
+@pytest.mark.asyncio
+async def test_hours_are_matched_by_time_not_by_position(monkeypatch):
+    times = _hours(4)
+    # NBM starts an hour later, lists its hours out of order, repeats one, and has one ECMWF never mentions
+    nbm = _payload([times[3] + 3600, times[2], times[1], times[1]], [999.0, 200.0, 300.0, 300.0],
+                   [899.0, 100.0, 200.0, 200.0], [100.0, 100.0, 100.0, 100.0], [0.0, 0.0, 0.0, 0.0])
+    _setup(monkeypatch, lambda p: _ifs(times) if p.get("models") == IFS else nbm)
+    out = await weather_client.fetch_irradiance(37.0, -122.0)
+    assert [r["ts"] for r in out["hourly"]] == times               # ECMWF's hours, nothing added
+    assert [r["ghi_w_m2"] for r in out["hourly"]] == [400.0, 400.0, 400.0, 700.0]
+
+
+@pytest.mark.asyncio
+async def test_an_ecmwf_hour_without_the_split_is_kept_as_is(monkeypatch):
+    times = _hours(2)
+    ifs = _payload(times, [400.0, 500.0], [None, 400.0], [None, 100.0], [20.0, 40.0])
+    nbm = _payload(times, [200.0, 300.0], [100.0, 150.0], [100.0, 150.0], [0.0, 20.0])
+    _setup(monkeypatch, lambda p: ifs if p.get("models") == IFS else nbm)
+    out = await weather_client.fetch_irradiance(37.0, -122.0)
+    first, second = out["hourly"]
+    assert first == {"ts": times[0], "ghi_w_m2": 400.0, "cloud_cover_pct": 20.0}
+    assert second["ghi_w_m2"] == 400.0 and out["model"] == f"{IFS}+{NBM}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("odd", [[], "text", 5, {"hourly": []}])
+async def test_an_odd_answer_from_ecmwf_falls_back_to_the_default(monkeypatch, odd):
+    times = _hours(2)
+    default = _payload(times, [50.0, 60.0], [40.0, 50.0], [10.0, 10.0], [0.0, 0.0])
+    calls = _setup(monkeypatch, lambda p: odd if p.get("models") == IFS else (_nbm(times) if p.get("models") else default))
+    out = await weather_client.fetch_irradiance(37.0, -122.0)
+    assert [c.get("models") for c in calls] == [IFS, None]
+    assert out["model"] == "best_match" and [r["ghi_w_m2"] for r in out["hourly"]] == [50.0, 60.0]
+
+
+@pytest.mark.asyncio
+async def test_an_odd_answer_from_every_model_serves_the_stored_forecast(monkeypatch):
+    import location
+    now = time.time()
+    future = [{"ts": int(now) // 3600 * 3600 + 3600 * (i + 1), "ghi_w_m2": 500.0, "cloud_cover_pct": 5.0}
+              for i in range(48)]
+
+    class _LastGood(_Stored):
+        def get_weather_forecast(self, since_ts=0):
+            return [r for r in future if r["ts"] >= since_ts], int(now) - 600
+
+        def list_weather_observations(self, since_ts=0, limit=0):
+            return []
+    _setup(monkeypatch, lambda p: [])
+    import energy_db
+    monkeypatch.setattr(energy_db, "EnergyDB", _LastGood)
+    monkeypatch.setattr(location, "get_tz_offset", lambda: 0)
+    out = await weather_client.fetch_irradiance(37.0, -122.0)
+    assert out.get("stale") is True and not out.get("error") and len(out["hourly"]) == 48
 
 
 @pytest.mark.asyncio

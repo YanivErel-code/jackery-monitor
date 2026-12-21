@@ -122,7 +122,7 @@ async def fetch_irradiance(
     async with httpx.AsyncClient(timeout=15.0) as client:
         try:
             j = None
-            blended: set[int] = set()
+            blended: dict[int, list[str]] = {}
             model = ""
             if models:
                 # The first model first; Open-Meteo's default if it is
@@ -135,6 +135,7 @@ async def fetch_irradiance(
                         log.warning("weather model %s returned gaps; using the default", models[0])
                         j = None
                 except Exception as error:
+                    j = None
                     log.warning("weather model %s unavailable (%s); using the default",
                                 models[0], str(error) or type(error).__name__)
                 if j is not None:
@@ -145,13 +146,15 @@ async def fetch_irradiance(
                         j, blended, used = _blend(j, members)
                     except Exception as error:      # a malformed answer: the first model alone
                         log.warning("weather models not averaged (%s)", str(error) or type(error).__name__)
-                        blended, used = set(), []
+                        blended, used = {}, []
                     if used:
                         model = "+".join([models[0], *used])
             if j is None:
                 r = await client.get(API_URL, params=params)
                 r.raise_for_status()
                 j = r.json()
+                if not isinstance(j, dict):
+                    raise ValueError(f"unexpected answer from Open-Meteo: {type(j).__name__}")
         except Exception as e:
             # httpx timeout exceptions stringify to "" (e.g.
             # ConnectTimeout('')), and callers gate on
@@ -235,12 +238,12 @@ async def fetch_irradiance(
         _cache[key] = (now + CACHE_TTL_S, out)
     log.info("weather: %d hours fetched (past %d / forecast %d days) for (%.3f,%.3f) tz=%s model=%s blended=%d",
              len(rows), past_days, forecast_days, lat, lon, timezone, model, len(blended))
-    # Which source each stored hour came from: the mean only where every
-    # model had the hour, the first model alone elsewhere.
+    # Which source each stored hour came from: the first model plus the
+    # models averaged into that hour, the first model alone elsewhere.
     base_model = model.split("+")[0]
 
     def tagged(row: dict[str, Any]) -> dict[str, Any]:
-        return {**row, "model": model if row["ts"] in blended else base_model}
+        return {**row, "model": "+".join([base_model, *blended.get(row["ts"], [])])}
 
     # Persist PAST observations so a future learning job has the actual
     # GHI + cloud cover paired with the actual solar_w (samples table).
@@ -297,14 +300,15 @@ def _at(hourly: dict, key: str, index: int) -> float | None:
     return values[index] if index < len(values) else None
 
 
-def _blend(base: dict, members: list[tuple[str, dict]]) -> tuple[dict, set[int], list[str]]:
+def _blend(base: dict, members: list[tuple[str, dict]]) -> tuple[dict, dict[int, list[str]], list[str]]:
     """Average each member into the base response, hour by hour.
 
     An hour is averaged when the base and the member both carry all three
     sunlight figures (GHI, direct, diffuse) for it: the three together, so
     direct + diffuse still equals GHI, and with cloud cover. Elsewhere (past
-    a member's horizon, a gap) the base keeps its own values. Returns the
-    response with unsuffixed keys, the averaged hours, and the members that
+    a member's horizon, a gap) the base keeps its own values. Hours are
+    matched by timestamp, not by position. Returns the response with
+    unsuffixed keys, {hour: members averaged into it}, and the members that
     contributed at least one hour."""
     hourly = base.get("hourly") or {}
     times = hourly.get("time") or []
@@ -318,8 +322,7 @@ def _blend(base: dict, members: list[tuple[str, dict]]) -> tuple[dict, set[int],
                 by_ts[int(ts)] = ([float(value) for value in sun], _at(theirs, "cloud_cover", index))
         member_hours.append((name, by_ts))
     out = {key: list(values) if isinstance(values, list) else values for key, values in hourly.items()}
-    blended: set[int] = set()
-    used: list[str] = []
+    blended: dict[int, list[str]] = {}
     for index, ts in enumerate(times):
         own = [_at(hourly, key, index) for key in _RADIATION]
         if any(value is None for value in own):
@@ -333,9 +336,9 @@ def _blend(base: dict, members: list[tuple[str, dict]]) -> tuple[dict, set[int],
                   if c is not None]
         if clouds and index < len(out.get("cloud_cover") or []):
             out["cloud_cover"][index] = sum(clouds) / len(clouds)
-        blended.add(int(ts))
-        used.extend(name for name, _ in found if name not in used)
-    used = [name for name, _ in members if name in used]
+        blended[int(ts)] = [name for name, _ in found]
+    contributed = {name for names in blended.values() for name in names}
+    used = [name for name, _ in members if name in contributed]
     return {**base, "hourly": out}, blended, used
 
 

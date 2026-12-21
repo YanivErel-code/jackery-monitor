@@ -383,7 +383,7 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
-            "ts_iso": "2026-12-21T12:00:00+00:00",
+            "ts_iso": "2026-12-21T17:30:00+00:00",
             "subsystem": "forecaster/weather",
             "summary": (
                 "WEATHER INPUT IS A TWO-MODEL MEAN. The sunlight rows the "
@@ -396,7 +396,10 @@ def _recent_code_changes() -> list[dict[str, Any]]:
                 "unavailable, are ECMWF alone, so expect a small step at "
                 "the NBM horizon (usually tomorrow evening). Snapshot "
                 "weather.model reads 'ecmwf_ifs025+ncep_nbm_conus' when "
-                "the mean was used and 'ecmwf_ifs025' when not. Each "
+                "the mean was used, 'ecmwf_ifs025' when NBM was not, "
+                "'best_match' when ECMWF failed (Open-Meteo's default, "
+                "as before) and null when the forecast came from storage "
+                "during an outage. Each "
                 "weather_observations / weather_forecast row now records "
                 "its source in `model` (query_weather shows it); older rows "
                 "are null: Open-Meteo's default before 2026-11-27, ECMWF "
