@@ -495,7 +495,9 @@ QUERY_TOOLS: list[dict] = [
         "description": (
             "Hourly weather observations (Open-Meteo). Each row: hour "
             "(interval END), ghi_w_m2 (mean of preceding hour), "
-            "cloud_cover_pct (instantaneous at hour)."
+            "cloud_cover_pct (instantaneous at hour), model (the weather "
+            "model(s) the hour came from; null before 2026-12-21: Open-"
+            "Meteo's default until 2026-11-27, ECMWF IFS 0.25 after)."
         ),
         "input_schema": {
             "type": "object",

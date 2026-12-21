@@ -3,12 +3,14 @@ Open-Meteo wrapper for solar irradiance + cloud cover forecasts.
 
 Open-Meteo is free, no API key required. We pull both *past* observations
 (used to fit a per-device solar regression) and *future* hourly forecasts
-(used to predict solar generation) in a single call via past_days +
-forecast_days.
+(used to predict solar generation) in one call per weather model via
+past_days + forecast_days. With two models configured (the default), the
+rows are their hour-by-hour mean where both have the hour (see
+WEATHER_MODEL).
 
 Cache lives in-process with a TTL — forecasts don't change every minute and
-the regression refit is also infrequent. A single 5-day forecast call costs
-~one HTTP request per hour at the default cache TTL.
+the regression refit is also infrequent. A refresh costs one HTTP request
+per configured model, about once an hour at the default cache TTL.
 """
 from __future__ import annotations
 
@@ -44,9 +46,24 @@ REVERSE_GEOCODE_URL = (
 # 2026-11-26). Against seven months of panel output (2026-05 to 2026-11) the
 # ECMWF model's sunlight tracked production best: typical daily miss 1.08 kWh
 # in November against 1.56 for the default, 1.33 against 1.78 overall.
-# Set JACKERY_WEATHER_MODEL to another Open-Meteo model name, or to an empty
-# string for Open-Meteo's default.
-WEATHER_MODEL = os.environ.get("JACKERY_WEATHER_MODEL", "ecmwf_ifs025").strip()
+#
+# A second model is averaged in, hour by hour: NOAA's National Blend of
+# Models (NBM, hourly updates, radiation about 36 h ahead). Replayed as the
+# forecasts were issued (2026-05-12 to 12-20, the app's own fits), the mean
+# of the two missed the rest of the day's solar by 6.1% at 08:00 against 6.6%
+# for ECMWF alone, 6.1 against 6.8 at 10:00 and 6.6 against 7.4 at noon,
+# better in 7 of 8 months; the day-ahead total was unchanged (6.4 / 6.5%).
+# NBM alone, HRRR, ECMWF at 9 km, and learned model weights did no better.
+# Fog and late clearings that every model misses (2026-12-15, 12-20) remain.
+#
+# JACKERY_WEATHER_MODEL is a comma-separated list of Open-Meteo model names.
+# The first must cover every hour (if it fails or answers with gaps, Open-
+# Meteo's default is used, as before); each later one is averaged in for
+# the hours where it has all three sunlight figures, and skipped if it
+# fails. One name uses that model alone; an empty string, Open-Meteo's
+# default.
+WEATHER_MODEL = os.environ.get("JACKERY_WEATHER_MODEL", "ecmwf_ifs025,ncep_nbm_conus").strip()
+_RADIATION = ("shortwave_radiation", "direct_radiation", "diffuse_radiation")
 CACHE_TTL_S = 3600  # 1 hour
 DEFAULT_PAST_DAYS = 14
 DEFAULT_FORECAST_DAYS = 5
@@ -55,9 +72,16 @@ _cache: dict[str, tuple[float, dict]] = {}  # key -> (expires_at, data)
 _cache_lock = threading.Lock()
 
 
-def _cache_key(lat: float, lon: float, past_days: int, forecast_days: int) -> str:
+def _models() -> list[str]:
+    """The configured weather models, read at call time."""
+    return [name.strip() for name in WEATHER_MODEL.split(",") if name.strip()]
+
+
+def _cache_key(lat: float, lon: float, past_days: int, forecast_days: int,
+               models: list[str] | None = None) -> str:
     # Round lat/lon so trivially-different coords hit the same cache entry.
-    return f"{round(lat, 3)}:{round(lon, 3)}:{past_days}:{forecast_days}"
+    names = ",".join(_models() if models is None else models)
+    return f"{round(lat, 3)}:{round(lon, 3)}:{past_days}:{forecast_days}:{names}"
 
 
 async def fetch_irradiance(
@@ -78,7 +102,8 @@ async def fetch_irradiance(
         return {"hourly": [], "fetched_at": 0.0, "lat": 0.0, "lon": 0.0,
                 "error": "lat/lon not configured"}
 
-    key = _cache_key(lat, lon, past_days, forecast_days)
+    models = _models()
+    key = _cache_key(lat, lon, past_days, forecast_days, models)
     now = time.time()
     with _cache_lock:
         cached = _cache.get(key)
@@ -97,24 +122,39 @@ async def fetch_irradiance(
     async with httpx.AsyncClient(timeout=15.0) as client:
         try:
             j = None
-            if WEATHER_MODEL:
-                # The preferred model first; Open-Meteo's default if it is
+            blended: dict[int, list[str]] = {}
+            model = ""
+            if models:
+                # The first model first; Open-Meteo's default if it is
                 # unavailable or answers with gaps.
                 try:
-                    r = await client.get(API_URL, params={**params, "models": WEATHER_MODEL})
+                    r = await client.get(API_URL, params={**params, "models": models[0]})
                     r.raise_for_status()
                     j = r.json()
                     if not _complete(j):
-                        log.warning("weather model %s returned gaps; using the default", WEATHER_MODEL)
+                        log.warning("weather model %s returned gaps; using the default", models[0])
                         j = None
                 except Exception as error:
+                    j = None
                     log.warning("weather model %s unavailable (%s); using the default",
-                                WEATHER_MODEL, str(error) or type(error).__name__)
-            model = WEATHER_MODEL if j is not None else ""
+                                models[0], str(error) or type(error).__name__)
+                if j is not None:
+                    model = models[0]
+                    members = [(name, answer) for name in models[1:]
+                               if (answer := await _fetch_member(client, params, name)) is not None]
+                    try:
+                        j, blended, used = _blend(j, members)
+                    except Exception as error:      # a malformed answer: the first model alone
+                        log.warning("weather models not averaged (%s)", str(error) or type(error).__name__)
+                        blended, used = {}, []
+                    if used:
+                        model = "+".join([models[0], *used])
             if j is None:
                 r = await client.get(API_URL, params=params)
                 r.raise_for_status()
                 j = r.json()
+                if not isinstance(j, dict):
+                    raise ValueError(f"unexpected answer from Open-Meteo: {type(j).__name__}")
         except Exception as e:
             # httpx timeout exceptions stringify to "" (e.g.
             # ConnectTimeout('')), and callers gate on
@@ -189,14 +229,21 @@ async def fetch_irradiance(
         except Exception as e:
             log.warning("could not persist timezone offset: %s", e)
 
+    model = model or "best_match"
     out = {"hourly": rows, "fetched_at": now, "lat": lat, "lon": lon,
            "utc_offset_seconds": utc_offset_seconds, "timezone": timezone,
-           "model": model or "best_match"}
+           "model": model}
 
     with _cache_lock:
         _cache[key] = (now + CACHE_TTL_S, out)
-    log.info("weather: %d hours fetched (past %d / forecast %d days) for (%.3f,%.3f) tz=%s",
-             len(rows), past_days, forecast_days, lat, lon, timezone)
+    log.info("weather: %d hours fetched (past %d / forecast %d days) for (%.3f,%.3f) tz=%s model=%s blended=%d",
+             len(rows), past_days, forecast_days, lat, lon, timezone, model, len(blended))
+    # Which source each stored hour came from: the first model plus the
+    # models averaged into that hour, the first model alone elsewhere.
+    base_model = model.split("+")[0]
+
+    def tagged(row: dict[str, Any]) -> dict[str, Any]:
+        return {**row, "model": "+".join([base_model, *blended.get(row["ts"], [])])}
 
     # Persist PAST observations so a future learning job has the actual
     # GHI + cloud cover paired with the actual solar_w (samples table).
@@ -206,7 +253,7 @@ async def fetch_irradiance(
     if past_obs:
         try:
             from energy_db import EnergyDB
-            EnergyDB().upsert_weather_observations(past_obs)
+            EnergyDB().upsert_weather_observations([tagged(r) for r in past_obs])
         except Exception as e:
             log.debug("weather observation persist failed: %s", e)
 
@@ -217,7 +264,7 @@ async def fetch_irradiance(
     if future_rows:
         try:
             from energy_db import EnergyDB
-            EnergyDB().replace_weather_forecast(future_rows, cutoff_ts)
+            EnergyDB().replace_weather_forecast([tagged(r) for r in future_rows], cutoff_ts)
         except Exception as e:
             log.debug("weather forecast persist failed: %s", e)
 
@@ -229,6 +276,70 @@ def _complete(payload: dict) -> bool:
     hourly = payload.get("hourly") or {}
     times, ghi = hourly.get("time") or [], hourly.get("shortwave_radiation") or []
     return bool(times) and len(ghi) == len(times) and all(value is not None for value in ghi)
+
+
+async def _fetch_member(client: httpx.AsyncClient, params: dict, name: str) -> dict | None:
+    """One model to average in, or None. A failure here never reaches the
+    caller's fallbacks: the forecast then uses the first model alone."""
+    try:
+        r = await client.get(API_URL, params={**params, "models": name})
+        r.raise_for_status()
+        payload = r.json()
+    except Exception as error:
+        log.warning("weather model %s unavailable (%s); not averaged in",
+                    name, str(error) or type(error).__name__)
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        log.warning("weather model %s answered with an error; not averaged in", name)
+        return None
+    return payload
+
+
+def _at(hourly: dict, key: str, index: int) -> float | None:
+    values = hourly.get(key) or []
+    return values[index] if index < len(values) else None
+
+
+def _blend(base: dict, members: list[tuple[str, dict]]) -> tuple[dict, dict[int, list[str]], list[str]]:
+    """Average each member into the base response, hour by hour.
+
+    An hour is averaged when the base and the member both carry all three
+    sunlight figures (GHI, direct, diffuse) for it: the three together, so
+    direct + diffuse still equals GHI, and with cloud cover. Elsewhere (past
+    a member's horizon, a gap) the base keeps its own values. Hours are
+    matched by timestamp, not by position. Returns the response with
+    unsuffixed keys, {hour: members averaged into it}, and the members that
+    contributed at least one hour."""
+    hourly = base.get("hourly") or {}
+    times = hourly.get("time") or []
+    member_hours: list[tuple[str, dict[int, tuple[list[float], float | None]]]] = []
+    for name, payload in members:
+        theirs = payload.get("hourly") or {}
+        by_ts = {}
+        for index, ts in enumerate(theirs.get("time") or []):
+            sun = [_at(theirs, key, index) for key in _RADIATION]
+            if all(value is not None for value in sun):
+                by_ts[int(ts)] = ([float(value) for value in sun], _at(theirs, "cloud_cover", index))
+        member_hours.append((name, by_ts))
+    out = {key: list(values) if isinstance(values, list) else values for key, values in hourly.items()}
+    blended: dict[int, list[str]] = {}
+    for index, ts in enumerate(times):
+        own = [_at(hourly, key, index) for key in _RADIATION]
+        if any(value is None for value in own):
+            continue
+        found = [(name, by_ts[int(ts)]) for name, by_ts in member_hours if int(ts) in by_ts]
+        if not found:
+            continue
+        for k, key in enumerate(_RADIATION):
+            out[key][index] = (float(own[k]) + sum(sun[k] for _, (sun, _) in found)) / (len(found) + 1)
+        clouds = [c for c in [_at(hourly, "cloud_cover", index), *(cloud for _, (_, cloud) in found)]
+                  if c is not None]
+        if clouds and index < len(out.get("cloud_cover") or []):
+            out["cloud_cover"][index] = sum(clouds) / len(clouds)
+        blended[int(ts)] = [name for name, _ in found]
+    contributed = {name for names in blended.values() for name in names}
+    used = [name for name, _ in members if name in contributed]
+    return {**base, "hourly": out}, blended, used
 
 
 def clear_cache() -> None:

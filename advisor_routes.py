@@ -383,6 +383,35 @@ def _recent_code_changes() -> list[dict[str, Any]]:
     when interpreting historical samples / predictions / decisions."""
     return [
         {
+            "ts_iso": "2026-12-21T17:30:00+00:00",
+            "subsystem": "forecaster/weather",
+            "summary": (
+                "WEATHER INPUT IS A TWO-MODEL MEAN. The sunlight rows the "
+                "solar forecast fits and forecasts from (GHI, direct, "
+                "diffuse, cloud cover) are now, hour by hour, the mean of "
+                "ECMWF IFS 0.25 and NOAA's National Blend of Models (NBM) "
+                "wherever both have the hour: the 14 past days and about "
+                "the next 34 hours, since NBM's radiation stops about 36 h "
+                "after each run. Later hours, and every hour while NBM is "
+                "unavailable, are ECMWF alone, so expect a small step at "
+                "the NBM horizon (usually tomorrow evening). Snapshot "
+                "weather.model reads 'ecmwf_ifs025+ncep_nbm_conus' when "
+                "the mean was used, 'ecmwf_ifs025' when NBM was not, "
+                "'best_match' when ECMWF failed (Open-Meteo's default, "
+                "as before) and null when the forecast came from storage "
+                "during an outage. Each "
+                "weather_observations / weather_forecast row now records "
+                "its source in `model` (query_weather shows it); older rows "
+                "are null: Open-Meteo's default before 2026-11-27, ECMWF "
+                "after. Why: replayed over 2026-05-12..12-20 as issued, the "
+                "rest-of-day solar miss fell 6.6 -> 6.1% at 08:00 and "
+                "7.4 -> 6.6% at noon, day-ahead unchanged. Fog and late "
+                "clearings that every model misses (2026-12-15, 12-20) "
+                "are unchanged; do not read a cloudy-day miss as a "
+                "regression of this change."
+            ),
+        },
+        {
             "ts_iso": "2026-12-13T22:30:00+00:00",
             "subsystem": "forecaster",
             "summary": (
@@ -1586,6 +1615,7 @@ def _make_advisor_query_fn(state, helpers: AdvisorHelpers, device_sn: str):
                     "hour": _iso(w["ts"]),
                     "ghi_w_m2": w.get("ghi_w_m2"),
                     "cloud_cover_pct": w.get("cloud_cover_pct"),
+                    "model": w.get("model"),
                 })
             return {"rows": out[:_MAX_TOOL_ROWS], "row_count": len(out),
                     "truncated": len(out) > _MAX_TOOL_ROWS}

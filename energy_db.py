@@ -198,6 +198,7 @@ CREATE TABLE IF NOT EXISTS weather_observations (
     cloud_cover_pct REAL,
     direct_w_m2     REAL,                -- direct part of ghi (horizontal)
     diffuse_w_m2    REAL,                -- diffuse part of ghi
+    model           TEXT,                -- source, e.g. ecmwf_ifs025+ncep_nbm_conus; NULL before 2026-12
     PRIMARY KEY (ts)
 );
 
@@ -213,6 +214,7 @@ CREATE TABLE IF NOT EXISTS weather_forecast (
     direct_w_m2     REAL,
     diffuse_w_m2    REAL,
     fetched_at      INTEGER NOT NULL,    -- when this forecast was pulled
+    model           TEXT,                -- source of the hour (see weather_observations)
     PRIMARY KEY (ts)
 );
 
@@ -366,12 +368,15 @@ def _opt_float(value: Any) -> float | None:
     return float(value) if value is not None else None
 
 
-def _weather_row(r: tuple) -> dict:
+def _weather_row(r: tuple, model: str | None = None) -> dict:
     """(ts, ghi, cloud, direct, diffuse, ...) → the dict the forecaster
-    reads. The split is left out for hours stored without it."""
+    reads. The split is left out for hours stored without it, the source
+    model for hours stored without one."""
     row = {"ts": r[0], "ghi_w_m2": r[1], "cloud_cover_pct": r[2]}
     if r[3] is not None and r[4] is not None:
         row.update(direct_w_m2=r[3], diffuse_w_m2=r[4])
+    if model is not None:
+        row["model"] = model
     return row
 
 
@@ -529,13 +534,14 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
             # MAE to predictions made by post-cutoff code, so wild errors
             # from older buggy code don't drag the displayed accuracy down.
             # Sunlight split into its direct and diffuse parts, which tilted
-            # panels respond to differently. NULL on hours stored before.
+            # panels respond to differently, and the weather model(s) an hour
+            # came from. NULL on hours stored before.
             for table in ("weather_observations", "weather_forecast"):
                 existing_wx = {row[1] for row in c.execute(
                     f"PRAGMA table_info({table})").fetchall()}
-                for column in ("direct_w_m2", "diffuse_w_m2"):
+                for column, kind in (("direct_w_m2", "REAL"), ("diffuse_w_m2", "REAL"), ("model", "TEXT")):
                     if column not in existing_wx:
-                        c.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             existing_ds = {row[1] for row in c.execute(
                 "PRAGMA table_info(daily_solar_summary)").fetchall()}
             if "predictions_made_at" not in existing_ds:
@@ -867,19 +873,21 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
     # ---------- weather observations (GHI + cloud cover history) ----------
     def upsert_weather_observations(self, rows: list[dict]) -> int:
         """Bulk-write weather observations. Each row is {ts, ghi_w_m2,
-        cloud_cover_pct, direct_w_m2, diffuse_w_m2}. Once we've recorded a
-        value for a given hour we don't overwrite it (Open-Meteo's
+        cloud_cover_pct, direct_w_m2, diffuse_w_m2, model}. Once we've
+        recorded a value for a given hour we don't overwrite it (Open-Meteo's
         historical re-analysis can shift a tiny bit and we'd rather have
         the value we saw at observation time). The one exception: an hour
         stored before the direct/diffuse split existed gets the split
-        filled in, so the solar fit has history to learn from at once."""
+        filled in, so the solar fit has history to learn from at once. The
+        source model is the first write's: it names where the GHI came from."""
         if not rows:
             return 0
         prepared = [
             (int(r["ts"]),
              float(r.get("ghi_w_m2") or 0),
              float(r["cloud_cover_pct"]) if r.get("cloud_cover_pct") is not None else None,
-             _opt_float(r.get("direct_w_m2")), _opt_float(r.get("diffuse_w_m2")))
+             _opt_float(r.get("direct_w_m2")), _opt_float(r.get("diffuse_w_m2")),
+             r.get("model") or None)
             for r in rows if r.get("ts")
         ]
         if not prepared:
@@ -887,8 +895,8 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
         with self._conn() as c:
             c.executemany(
                 """INSERT INTO weather_observations
-                       (ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2)
-                   VALUES (?, ?, ?, ?, ?)
+                       (ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, model)
+                   VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(ts) DO UPDATE SET
                        direct_w_m2 = excluded.direct_w_m2,
                        diffuse_w_m2 = excluded.diffuse_w_m2
@@ -904,14 +912,14 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
         returns everything stored."""
         with self._conn() as c:
             rows = c.execute(
-                """SELECT ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2
+                """SELECT ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, model
                      FROM weather_observations
                     WHERE ts >= ?
                     ORDER BY ts ASC
                     LIMIT ?""",
                 (int(since_ts), int(limit)),
             ).fetchall()
-        return [_weather_row(r) for r in rows]
+        return [_weather_row(r, r[5]) for r in rows]
 
     def last_battery_full_ts(self, device_sn: str, full_pct: int = 100,
                              lookback_days: int = 365) -> int | None:
@@ -1009,13 +1017,13 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
         """Store the latest forecast (future hourly GHI + cloud), replacing
         any prior. Served as the last-good forecast when the live API is
         unreachable. Each row is {ts, ghi_w_m2, cloud_cover_pct,
-        direct_w_m2, diffuse_w_m2}."""
+        direct_w_m2, diffuse_w_m2, model}."""
         prepared = [
             (int(r["ts"]),
              float(r.get("ghi_w_m2") or 0),
              float(r["cloud_cover_pct"]) if r.get("cloud_cover_pct") is not None else None,
              _opt_float(r.get("direct_w_m2")), _opt_float(r.get("diffuse_w_m2")),
-             int(fetched_at))
+             int(fetched_at), r.get("model") or None)
             for r in rows if r.get("ts")
         ]
         with self._conn() as c:
@@ -1023,8 +1031,8 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
             if prepared:
                 c.executemany(
                     """INSERT OR REPLACE INTO weather_forecast
-                           (ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, fetched_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
+                           (ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, fetched_at, model)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     prepared,
                 )
         return len(prepared)
@@ -1034,7 +1042,7 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
         oldest first. fetched_at is 0 when the table is empty."""
         with self._conn() as c:
             rows = c.execute(
-                """SELECT ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, fetched_at
+                """SELECT ts, ghi_w_m2, cloud_cover_pct, direct_w_m2, diffuse_w_m2, fetched_at, model
                      FROM weather_forecast
                     WHERE ts >= ?
                     ORDER BY ts ASC""",
@@ -1043,7 +1051,7 @@ class EnergyDB(MeasurementQualityMixin, ForecastTablesMixin, AutomationTablesMix
         if not rows:
             return [], 0
         fetched_at = int(rows[0][5] or 0)
-        return [_weather_row(r) for r in rows], fetched_at
+        return [_weather_row(r, r[6]) for r in rows], fetched_at
 
     # ---------- per-expansion-battery state ----------
     def record_battery_packs(self, parent_sn: str, packs: list[dict],
