@@ -69,7 +69,10 @@ still needs reporter hardware validation. See [Home monitoring](docs/jackery-hom
   a manual AC-off command pauses recovery for 60 seconds; pending recovery
   cycles also honor this pause and changes to the device's recovery setting.
 - **Forecast tab** — 5-day hourly SOC simulation. Solar regression fitted
-  from your own observed solar-vs-GHI pairs (Open-Meteo); load model uses
+  from your own observed solar-vs-GHI pairs (Open-Meteo: the hour-by-hour
+  mean of the ECMWF and NBM models where both cover the hour, ECMWF alone
+  after; set `JACKERY_WEATHER_MODEL` to a comma-separated list of model
+  names to change it); load model uses
   per-hour-of-day medians with a runaway-bucket cap so a single high-output
   event doesn't dominate. Predicted-vs-actual chart accumulates over time.
   **Sunset / sunrise accuracy** keeps the first ready sunrise prediction
@@ -844,8 +847,9 @@ What leaves the NAS:
     just the action + reasoning + a few SOC numbers.
   - Disable at any time by clearing the API key on the Settings page.
 - Calls to **Open-Meteo** (free, keyless weather API) for
-  GHI + cloud-cover forecasts. Just your latitude/longitude in the
-  query — no account, no key, no other data.
+  GHI + cloud-cover forecasts, one request per weather model about once
+  an hour. Just your latitude/longitude in the query — no account, no
+  key, no other data.
 
 What is **never** sent off-device by this app:
 

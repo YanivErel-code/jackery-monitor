@@ -87,6 +87,15 @@ limitations still apply; a major version is not a hardware safety guarantee.
   different build.
 
 ### Fixed
+- Solar forecast: the sunlight it works from is now the hour-by-hour mean of
+  two weather models, ECMWF and NOAA's National Blend of Models, for the hours
+  both cover (the past two weeks and about the next day and a half), and
+  ECMWF alone after that or when the second model is unavailable. Replayed
+  over seven months of forecasts as they were issued, the miss on the rest
+  of the day's solar fell from 6.6% to 6.1% at 8 AM and from 7.4% to 6.6% at
+  noon; the day-ahead total is unchanged. `JACKERY_WEATHER_MODEL` now takes
+  a comma-separated list. Each stored weather hour records which model(s) it
+  came from.
 - Solar forecast: the hour-of-day shape now follows a shadow that moves with
   the season. Each hour's factor weighs recent days and clear hours more, is
   pulled less toward 1.0, covers the dim first and last hour of the day, and
