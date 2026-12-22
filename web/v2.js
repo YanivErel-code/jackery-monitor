@@ -657,14 +657,14 @@
   // new server. Reload when the server reports a different build, unless the
   // user is in the middle of typing; then offer it instead.
   const BUILD = document.querySelector('meta[name="ui-build"]')?.content || '';
+  const typing = () => /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || '');
   function checkBuild(serverBuild) {
     if (!serverBuild || !BUILD || BUILD === '__UI_BUILD__' || serverBuild === BUILD) return;
-    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || '');
     // Reload at most once per build, so a cache that keeps handing back the
     // old shell cannot trap the page in a reload loop.
     let tried = null;
     try { tried = sessionStorage.getItem('jackery_reloaded_for'); } catch (e) { /* private mode */ }
-    if (typing || tried === serverBuild) { $('update-bar').hidden = false; return; }
+    if (typing() || tried === serverBuild) { $('update-bar').hidden = false; return; }
     try { sessionStorage.setItem('jackery_reloaded_for', serverBuild); } catch (e) { $('update-bar').hidden = false; return; }
     location.reload();
   }
@@ -681,6 +681,7 @@
       $('hl-badge').textContent = 'Unavailable';
       $('hl-title').textContent = 'The charging plan is not available.';
       $('hl-detail').textContent = e.message;
+      signIn.check();           // the live connection can outlast the sign-in
     }
     getJson('/api/algorithm/review_status' + snQuery()).then((r) => { attention.review = r; renderAttention(); }).catch(() => {});
     getJson('/api/forecast/health' + snQuery()).then((r) => { attention.forecast = r; renderAttention(); }).catch(() => {});
@@ -707,6 +708,70 @@
       if (pages[current]) pages[current].show(true);
     }
   }
+  // Away from home the page sits behind Cloudflare's sign-in, which runs out
+  // while the page stays open. From then on every request is answered with a
+  // redirect to a sign-in page on another site. The page's own requests and
+  // its live connection cannot follow that, so they fail until the page is
+  // loaded again, which does reach the sign-in (the iPhone app opens its own
+  // for it). `redirect: 'manual'` tells this apart from a lost network or a
+  // restarting monitor, where a reload would only lose the page.
+  function signInWatch({ request, visible, busy, reload, now, kept }) {
+    const AGAIN_MS = 60000;
+    // Kept across the reload: were the page ever to load again without a
+    // sign-in, it must not go round in circles.
+    let askedAt = kept.read();
+    if (askedAt !== null && !(now() - askedAt < AGAIN_MS)) askedAt = null;
+    async function check() {
+      if (askedAt !== null || !visible() || busy()) return;
+      let answer;
+      try { answer = await request('/api/auth/me', { redirect: 'manual', cache: 'no-store' }); } catch (e) { return; }
+      if (answer.type !== 'opaqueredirect' || askedAt !== null || !visible() || busy()) return;
+      askedAt = now();
+      kept.write(askedAt);
+      reload();
+    }
+    return {
+      check,
+      connected() { askedAt = null; kept.write(null); },
+      // A sign-in that was cancelled is asked for again the next time the
+      // page is opened, not over and over while it stays on screen.
+      shown() {
+        if (askedAt !== null && now() - askedAt > AGAIN_MS) askedAt = null;
+        return check();
+      },
+    };
+  }
+  // On screen for a second first: the page wakes before the iPhone app is in
+  // front, and iOS refuses a sign-in sheet asked for that early.
+  const SETTLE_MS = 1000;
+  let shownAt = -Infinity;
+  const signIn = signInWatch({
+    request: (url, options) => fetch(url, options),
+    visible: () => document.visibilityState === 'visible' && Date.now() - shownAt >= SETTLE_MS,
+    // Writing something. A tick box or menu keeps the focus after it is used,
+    // with nothing left to lose.
+    busy: () => {
+      const field = document.activeElement;
+      return field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' && !/^(checkbox|radio|button|submit)$/.test(field.type));
+    },
+    reload: () => location.reload(),
+    now: () => Date.now(),
+    kept: {
+      read() { try { return Number(sessionStorage.getItem('jackery_sign_in_asked')) || null; } catch (e) { return null; } },
+      write(at) {
+        try {
+          if (at === null) sessionStorage.removeItem('jackery_sign_in_asked');
+          else sessionStorage.setItem('jackery_sign_in_asked', String(at));
+        } catch (e) { /* private mode */ }
+      },
+    },
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    shownAt = Date.now();
+    setTimeout(() => signIn.shown(), SETTLE_MS + 50);
+  });
+
   function connect() {
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
     ws.onmessage = (ev) => {
@@ -714,9 +779,11 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === 'snapshot' || msg.type === 'telemetry' || msg.type === 'status') applyStatus(msg.data);
     };
+    ws.onopen = () => signIn.connected();
     ws.onclose = () => {
       $('conn-dot').classList.remove('ok');
       $('conn-text').textContent = 'Reconnecting…';
+      signIn.check();
       setTimeout(connect, 3000);
     };
   }
