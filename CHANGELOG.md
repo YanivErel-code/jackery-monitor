@@ -87,6 +87,10 @@ limitations still apply; a major version is not a hardware safety guarantee.
   different build.
 
 ### Fixed
+- A dashboard left open past its Cloudflare sign-in said "Reconnecting…" for
+  good, and the iPhone app had to be closed to get the sign-in back. The page
+  now notices that the sign-in has run out and loads again, which brings it
+  up. A lost network or a restarting monitor does not reload the page.
 - Solar forecast: the sunlight it works from is now the hour-by-hour mean of
   two weather models, ECMWF and NOAA's National Blend of Models, for the hours
   both cover (the past two weeks and about the next day and a half), and
