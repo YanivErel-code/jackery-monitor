@@ -186,6 +186,8 @@
     const stuck = status.data_stuck;
     $('conn-text').textContent = stuck ? 'Old data' : connected ? 'Connected' : (status.connection_status || 'Disconnected');
     $('now-title').textContent = nowTitle(stuck, clock);
+    $('bat-title').textContent = !stuck ? 'Battery' : stuck.last_real_ts
+      ? 'Battery at ' + clock(stuck.last_real_ts, true) : 'Battery, old reading';
 
     const soc = num(t.system_soc_pct) ?? num(t.battery_percent);
     const capacity = num(t.capacity_wh);
@@ -196,7 +198,7 @@
 
     const toFull = num(t.time_to_full_h), toEmpty = num(t.time_remaining_h);
     const hours = (h) => (h < 1 ? Math.round(h * 60) + ' min' : h.toFixed(1) + ' hours');
-    $('bat-time').textContent = toFull ? 'Full in ' + hours(toFull) : toEmpty ? 'Empty in ' + hours(toEmpty) : 'Holding steady';
+    $('bat-time').textContent = stuck ? '—' : toFull ? 'Full in ' + hours(toFull) : toEmpty ? 'Empty in ' + hours(toEmpty) : 'Holding steady';
 
     const solar = num(t.solar_input_w), grid = num(t.grid_w) ?? num(t.ac_input_w), home = num(t.output_power_w);
     $('now-solar').textContent = watts(solar);
@@ -224,9 +226,9 @@
     $('solar-saved').textContent = num(saved.solar_value) == null ? '' : 'worth ' + usd(saved.solar_value) + ' at grid rates';
     $('home-kwh').textContent = kwh(today.output_wh);
     const net = batteryNet(solar, grid, home, num(t.input_power_w), num(t.car_input_w));
-    const filling = net > 20, draining = net < -20;
+    const filling = net > 20 && !stuck, draining = net < -20 && !stuck;
     $('now-net').classList.toggle('filling', filling);
-    $('now-net-text').textContent = filling ? 'Battery filling' : draining ? 'Battery draining' : 'Battery holding steady';
+    $('now-net-text').textContent = stuck ? 'No live data, so charging can’t be seen here' : filling ? 'Battery filling' : draining ? 'Battery draining' : 'Battery holding steady';
     $('now-net-w').textContent = filling || draining ? (net > 0 ? '+' : '−') + watts(Math.abs(net)) : '';
 
     renderPacks(t);

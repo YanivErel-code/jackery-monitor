@@ -222,6 +222,16 @@ def test_the_bridge_reports_a_frozen_cloud_long_before_the_energy_proof(bridge, 
     assert bridge.state.live_feed.health(SN)["stuck_since"] is None
 
 
+def test_a_fault_in_the_check_never_stops_readings(bridge, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("fault")
+    monkeypatch.setattr(bridge.state.live_feed, "poll", broken)
+    monkeypatch.setattr(bridge.state.live_feed, "push", broken)
+    bridge._merge_cloud_properties(SN, props(484), source="http")
+    bridge._merge_cloud_properties(SN, {"op": 500}, source="mqtt")
+    assert bridge.state.telemetry_by_sn[SN]["output_power_w"] == 500
+
+
 # ---- through the monitor ----------------------------------------------
 
 def stuck_cloud(**feed):

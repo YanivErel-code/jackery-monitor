@@ -766,7 +766,11 @@ def _merge_cloud_properties(device_sn: str, props: dict, *, source: str,
     state.ts_by_sn[device_sn] = received_at
     _observe_cloud_measurements(device_sn)
     if not home:
-        _observe_live_feed(device_sn, props, telemetry, source=source, now=received_at)
+        try:
+            _observe_live_feed(device_sn, props, telemetry, source=source, now=received_at)
+        except Exception:
+            # It only informs. It must never stop readings from coming in.
+            log.exception("live feed check failed")
     return raw
 
 
