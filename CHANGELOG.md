@@ -10,6 +10,14 @@ limitations still apply; a major version is not a hardware safety guarantee.
 ## [Unreleased]
 
 ### Added
+- "Jackery's cloud is stuck. Last real reading 7:58 PM." When the cloud keeps
+  answering with an old snapshot, the dashboard and the lock-screen card say
+  so within about five minutes, instead of showing old numbers as live and
+  warning that the battery isn't charging. The "lost contact" phone alert
+  says it too, 15 minutes after the last real reading by default. Nothing is
+  learned from the frozen readings, and they are set aside (kept, and
+  reversible) once the planner no longer looks back at them. The rules for
+  charging are unchanged.
 - Alerts as push notifications to the Jackery iOS app: battery low, on
   course to fall below the reserve, plug on but not charging, AC output
   tripped, charging held by laundry for a long time, lost contact with the

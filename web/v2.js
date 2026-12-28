@@ -163,12 +163,31 @@
     return inflow - Math.round(home ?? 0);
   }
 
+  // The power card's heading: live, or how old its numbers are. Pure
+  // (tests/dashboard_stuck_data.test.js).
+  function nowTitle(stuck, clock) {
+    if (!stuck) return 'Right now';
+    return stuck.last_real_ts ? 'Last real reading, ' + clock(stuck.last_real_ts, true) : 'Old reading';
+  }
+
+  // What the connection adds to "Needs attention", or null. Pure.
+  function connectionNote(status) {
+    if (!status || status.connection_status === 'connected') return null;
+    if (status.data_stuck) return ['warn', 'Jackery’s cloud is stuck', (status.connection_error || '') +
+      ' The levels, power and cost on this page are from before then. The app does not learn from readings of this time.'];
+    return ['alert', 'Not connected to the Jackery', status.connection_error || 'Readings on this page may be out of date.'];
+  }
+
   function renderStatus() {
     if (!status) return;
     const t = status.telemetry || {};
     const connected = status.connection_status === 'connected';
     $('conn-dot').classList.toggle('ok', connected);
-    $('conn-text').textContent = connected ? 'Connected' : (status.connection_status || 'Disconnected');
+    const stuck = status.data_stuck;
+    $('conn-text').textContent = stuck ? 'Old data' : connected ? 'Connected' : (status.connection_status || 'Disconnected');
+    $('now-title').textContent = nowTitle(stuck, clock);
+    $('bat-title').textContent = !stuck ? 'Battery' : stuck.last_real_ts
+      ? 'Battery at ' + clock(stuck.last_real_ts, true) : 'Battery, old reading';
 
     const soc = num(t.system_soc_pct) ?? num(t.battery_percent);
     const capacity = num(t.capacity_wh);
@@ -179,7 +198,7 @@
 
     const toFull = num(t.time_to_full_h), toEmpty = num(t.time_remaining_h);
     const hours = (h) => (h < 1 ? Math.round(h * 60) + ' min' : h.toFixed(1) + ' hours');
-    $('bat-time').textContent = toFull ? 'Full in ' + hours(toFull) : toEmpty ? 'Empty in ' + hours(toEmpty) : 'Holding steady';
+    $('bat-time').textContent = stuck ? '—' : toFull ? 'Full in ' + hours(toFull) : toEmpty ? 'Empty in ' + hours(toEmpty) : 'Holding steady';
 
     const solar = num(t.solar_input_w), grid = num(t.grid_w) ?? num(t.ac_input_w), home = num(t.output_power_w);
     $('now-solar').textContent = watts(solar);
@@ -190,7 +209,7 @@
     }
     // Dots travel only on lines carrying power; more watts, faster dot.
     for (const [name, w] of [['solar', solar], ['grid', grid], ['home', home]]) {
-      const on = (w ?? 0) > 5;
+      const on = (w ?? 0) > 5 && !stuck;      // nothing moves on old numbers
       $('flow-line-' + name).classList.toggle('on', on);
       const dot = $('flow-dot-' + name);
       dot.setAttribute('visibility', on ? 'visible' : 'hidden');
@@ -207,9 +226,9 @@
     $('solar-saved').textContent = num(saved.solar_value) == null ? '' : 'worth ' + usd(saved.solar_value) + ' at grid rates';
     $('home-kwh').textContent = kwh(today.output_wh);
     const net = batteryNet(solar, grid, home, num(t.input_power_w), num(t.car_input_w));
-    const filling = net > 20, draining = net < -20;
+    const filling = net > 20 && !stuck, draining = net < -20 && !stuck;
     $('now-net').classList.toggle('filling', filling);
-    $('now-net-text').textContent = filling ? 'Battery filling' : draining ? 'Battery draining' : 'Battery holding steady';
+    $('now-net-text').textContent = stuck ? 'No live data, so charging can’t be seen here' : filling ? 'Battery filling' : draining ? 'Battery draining' : 'Battery holding steady';
     $('now-net-w').textContent = filling || draining ? (net > 0 ? '+' : '−') + watts(Math.abs(net)) : '';
 
     renderPacks(t);
@@ -336,6 +355,7 @@
   function verificationCheck(ver) {
     const v = ver && ver.status;
     if (v === 'not_charging') return ['alert', 'Plug is on but the battery is not charging', 'Check the charger cable and the garage plug.'];
+    if (v === 'telemetry_unavailable') return ['warn', 'Charging can’t be confirmed right now', 'No new readings are arriving from the battery. Its own screen shows whether it is charging.'];
     if (v === 'charging') return ['ok', 'Charging confirmed', 'The battery is taking power while the plug is on.'];
     if (v === 'pending' && ver.waiting_on === 'weak_sunlight') return ['warn', 'Plug is on, waiting for the battery to start', 'In weak morning or evening light the battery can take a while to accept power. Nothing needs fixing.'];
     // During the charge to 100% the battery takes the sun first: 0 W from the grid is expected.
@@ -458,9 +478,8 @@
 
   function renderAttention() {
     const notes = [];
-    if (status && status.connection_status !== 'connected') {
-      notes.push(['alert', 'Not connected to the Jackery', status.connection_error || 'Readings on this page may be out of date.']);
-    }
+    const connection = connectionNote(status);
+    if (connection) notes.push(connection);
     if (overview && overview.plan.feasible === false) {
       for (const w of overview.plan.warnings) notes.push(['alert', 'Charging plan', w]);
     }

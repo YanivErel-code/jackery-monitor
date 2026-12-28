@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import full_charge
+import live_feed
 
 log = logging.getLogger("alerts")
 
@@ -258,10 +259,13 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
     connection = facts.get("connection")
     if on("offline") and connection is not None and connection != "connected":
         minutes = float(rules["offline"]["after_min"])
+        stuck = state == "data_stuck"
         found["offline"] = Alert(
-            "offline", "Lost contact with the battery",
-            f"The monitor has had no data from the battery for {_hours(minutes)}.",
-            priority="high", delay_s=minutes * 60)
+            "offline", "No live data from the battery" if stuck else "Lost contact with the battery",
+            f"{title} {detail}".strip() if stuck
+            else f"The monitor has had no data from the battery for {_hours(minutes)}.",
+            # A stuck cloud is noticed after some quiet minutes; they count.
+            priority="high", delay_s=max(0.0, minutes * 60 - (live_feed.QUIET_S if stuck else 0)))
 
     backup = facts.get("backup_last_run") or {}
     if on("backup_failed") and backup and not backup.get("ok"):
@@ -396,7 +400,7 @@ LIVE_MAX_AGE_S = 7.5 * 3600
 LIVE_STATUS = {
     "charging": "Charging", "charging_peak": "Charging at peak rate", "hold": "Grid charging on hold",
     "not_charging": "Not charging", "scheduled": "Charge scheduled", "solar_enough": "Solar is enough",
-    "manual": "Automatic charging off",
+    "manual": "Automatic charging off", "data_stuck": "No live data",
 }
 
 
@@ -429,7 +433,12 @@ def live_content(summary: dict[str, Any], *, final: bool = False, solar: bool = 
     headline = summary.get("headline") or {}
     state = headline.get("state")
     status, title, tone = LIVE_STATUS.get(state), headline.get("title") or "", headline.get("tone") or "ok"
-    if state not in LIVE_STATES:
+    if state == "data_stuck":
+        # The numbers are old, so nothing may be claimed about charging or
+        # solar. A card stays up only while the grid plug is on.
+        if not final and not summary.get("charging_now"):
+            return None
+    elif state not in LIVE_STATES:
         sunny = _solar_card(summary) if solar and not final else None
         if sunny:
             state, tone, (status, title) = "solar", "ok", sunny

@@ -416,6 +416,7 @@ async def capture_mqtt_callbacks(bridge, monkeypatch):
 
     class FakeLoopClient(FakePackClient):
         token = "test"
+        push_connected = True
 
         async def fetch_devices(self):
             return [SimpleNamespace(device_id="TEST-ID", device_sn=SN, name="Test",

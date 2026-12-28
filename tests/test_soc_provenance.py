@@ -94,7 +94,8 @@ def test_frozen_measurements_render_as_an_error_not_a_healthy_connection(monitor
     monitor.state.last_status = {"battery_percent": 88, "measurement_suspect": True}
     status = monitor.serialize_status()
     assert status["connection_status"] == "error"
-    assert "frozen" in status["connection_error"].lower()
+    assert "stuck" in status["connection_error"].lower()
+    assert status["data_stuck"] == {"since": None, "last_real_ts": None}
 
 
 async def test_repeated_pack_cache_is_not_a_new_snapshot(monitor, monkeypatch):
