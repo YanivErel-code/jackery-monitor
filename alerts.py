@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import full_charge
+import live_feed
 
 log = logging.getLogger("alerts")
 
@@ -263,7 +264,8 @@ def conditions(facts: dict[str, Any], config: dict[str, Any],
             "offline", "No live data from the battery" if stuck else "Lost contact with the battery",
             f"{title} {detail}".strip() if stuck
             else f"The monitor has had no data from the battery for {_hours(minutes)}.",
-            priority="high", delay_s=minutes * 60)
+            # A stuck cloud is noticed after some quiet minutes; they count.
+            priority="high", delay_s=max(0.0, minutes * 60 - (live_feed.QUIET_S if stuck else 0)))
 
     backup = facts.get("backup_last_run") or {}
     if on("backup_failed") and backup and not backup.get("ok"):

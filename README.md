@@ -927,10 +927,15 @@ five minutes, the polled snapshot has not changed in any field, and at least
 takes 20 unchanged minutes at 200 W or more. An idle battery, a paused or
 taken-over session and a lost push connection of our own do not count. While
 stuck, the dashboard says "Jackery's cloud is stuck" with the time of the last
-real reading, the "lost contact" phone alert uses the same words, and readings
-from that moment on are quarantined and excluded from learning, reversibly.
-Several live updates in a row clear it. Smart-charge, solar and SOC rules do
-not use this faster signal; they still act only on the confirmed freeze above.
+real reading, and the "lost contact" phone alert uses the same words after its
+usual wait. Several live updates in a row clear it.
+
+Smart-charge, solar and SOC rules do not use this faster signal; they still act
+only on the confirmed freeze above, and until then they see the same readings
+as before. The frozen period is noted (`frozen_periods`) and excluded from
+learning at once. Its readings are quarantined, reversibly, three hours after
+the freeze ends, when no planning step looks back that far, or right away if
+the freeze is confirmed. A period a person restored is left alone.
 
 For a device with user-confirmed battery-side AC metering, set the per-device
 smart-charge config `ac_input_excludes_load: true` and `ac_supply_limit_w` to its

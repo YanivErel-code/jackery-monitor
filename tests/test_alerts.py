@@ -576,7 +576,10 @@ def test_a_stuck_cloud_uses_the_lost_contact_alert_and_no_other():
     assert set(found) == {"offline"}
     assert found["offline"].title == "No live data from the battery"
     assert "7:58 PM" in found["offline"].message
-    assert found["offline"].delay_s == 15 * 60
+    # 15 minutes after the last real reading; the first five have passed.
+    assert found["offline"].delay_s == 10 * 60
+    config["rules"]["offline"]["after_min"] = 1
+    assert alerts.conditions({"headline": STUCK_HEADLINE, "connection": "error"}, config)["offline"].delay_s == 0
 
 
 def test_the_lock_screen_card_claims_nothing_on_old_numbers():

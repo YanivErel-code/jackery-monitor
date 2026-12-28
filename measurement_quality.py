@@ -33,6 +33,14 @@ CREATE TABLE IF NOT EXISTS measurement_incidents (
     CHECK (end_ts > start_ts),
     CHECK (status IN ('quarantined', 'restored'))
 );
+CREATE TABLE IF NOT EXISTS frozen_periods (
+    device_sn TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (device_sn, start_ts),
+    CHECK (end_ts > start_ts)
+);
 CREATE TABLE IF NOT EXISTS measurement_quarantine (
     device_sn TEXT NOT NULL,
     start_ts INTEGER NOT NULL,
@@ -163,7 +171,93 @@ def _summary_patch(row: sqlite3.Row, start: int, end: int) -> dict[str, object]:
     return patch
 
 
+def _undone(connection: sqlite3.Connection, device_sn: str, start: float, end: float) -> bool:
+    """A person restored readings or learning here; the detectors leave it alone."""
+    return any(connection.execute(
+        f"SELECT 1 FROM {table} WHERE device_sn=? AND status='restored' "
+        "AND start_ts<? AND end_ts>? LIMIT 1", (device_sn, end, start)).fetchone()
+        for table in ("measurement_incidents", "learning_exclusions"))
+
+
 class MeasurementQualityMixin:
+    # ---- frozen periods: noted while they last, set aside later ----
+
+    def note_frozen_period(self: QualityHost, device_sn: str, start_ts: float, end_ts: float,
+                           *, reason: str) -> int | None:
+        """Write down that readings are frozen without touching them: the
+        planner goes on seeing what it saw. `settle_frozen_periods` sets them
+        aside later. Extends the period already noted for the same freeze.
+        Returns its start, or None when there is nothing to note."""
+        start, end = math.floor(start_ts / 60) * 60, math.ceil(end_ts / 60) * 60
+        with self._conn() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if _undone(connection, device_sn, start, end):
+                return None
+            noted = connection.execute(
+                "SELECT MAX(start_ts) FROM frozen_periods WHERE device_sn=? AND start_ts<? AND end_ts>?",
+                (device_sn, end, start)).fetchone()[0]
+            if noted is None:
+                done = connection.execute(
+                    "SELECT MAX(end_ts) FROM measurement_incidents WHERE device_sn=? "
+                    "AND status='quarantined' AND start_ts<? AND end_ts>?", (device_sn, end, start)).fetchone()[0]
+                noted = max(start, done or start)
+                if noted >= end:
+                    return None
+            connection.execute(
+                "INSERT INTO frozen_periods(device_sn,start_ts,end_ts,reason) VALUES(?,?,?,?) "
+                "ON CONFLICT(device_sn,start_ts) DO UPDATE SET end_ts=MAX(frozen_periods.end_ts,excluded.end_ts)",
+                (device_sn, noted, end, reason))
+        return int(noted)
+
+    def quarantine_frozen_period(self, device_sn: str, start_ts: float, end_ts: float,
+                                 *, reason: str) -> QualityResult | None:
+        """Set a confirmed freeze aside now. One freeze stays one incident: it
+        extends the incident or the noted period it overlaps. None when a
+        person restored this period."""
+        start, end = math.floor(start_ts / 60) * 60, math.ceil(end_ts / 60) * 60
+        with self._conn() as connection:
+            if _undone(connection, device_sn, start, end):
+                return None
+            for query in ("SELECT MAX(start_ts) FROM measurement_incidents WHERE device_sn=? "
+                          "AND status='quarantined' AND start_ts<? AND end_ts>?",
+                          "SELECT MIN(start_ts) FROM frozen_periods WHERE device_sn=? AND start_ts<? AND end_ts>?"):
+                known = connection.execute(query, (device_sn, end, start)).fetchone()[0]
+                if known is not None:
+                    start = known
+                    break
+        result = self.quarantine_measurements(device_sn, start, end, reason=reason)
+        with self._conn() as connection:
+            connection.execute("DELETE FROM frozen_periods WHERE device_sn=? AND start_ts>=? AND end_ts<=?",
+                               (device_sn, result["start_ts"], result["end_ts"]))
+        return result
+
+    def settle_frozen_periods(self, ended_before: float) -> list[str]:
+        """Set aside the noted periods that ended before then, except what a
+        person restored or an incident already covers. Returns the devices
+        whose readings changed."""
+        with self._conn() as connection:
+            periods = connection.execute(
+                "SELECT device_sn,start_ts,end_ts,reason FROM frozen_periods WHERE end_ts<=? "
+                "ORDER BY device_sn,start_ts", (ended_before,)).fetchall()
+        changed = []
+        for device_sn, start, end, reason in periods:
+            with self._conn() as connection:
+                undone = _undone(connection, device_sn, start, end)
+                covered = connection.execute(
+                    "SELECT start_ts,end_ts FROM measurement_incidents WHERE device_sn=? "
+                    "AND status='quarantined' AND start_ts<? AND end_ts>? ORDER BY start_ts",
+                    (device_sn, end, start)).fetchall()
+            cursor = start
+            for begin, finish in [] if undone else [*covered, (end, end)]:
+                if begin > cursor and self.quarantine_measurements(
+                        device_sn, cursor, begin, reason=reason)["archived_rows"]:
+                    changed.append(device_sn)
+                cursor = max(cursor, finish)
+            with self._conn() as connection:
+                connection.execute("DELETE FROM frozen_periods WHERE device_sn=? AND start_ts=? AND end_ts=?",
+                                   (device_sn, start, end))
+        return sorted(set(changed))
+
     def exclude_learning_interval(self: QualityHost, device_sn: str, start_ts: float,
                                   end_ts: float, *, reason: str) -> None:
         """Exclude SOC-based fits; retain all raw measurements and controller audit."""

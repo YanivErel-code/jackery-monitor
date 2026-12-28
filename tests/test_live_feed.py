@@ -119,6 +119,20 @@ def test_one_stray_push_does_not_end_the_freeze_but_a_steady_flow_does():
     assert feed.health(SN) == {"stuck_since": None, "last_real_ts": START + 5008}
 
 
+def test_a_freeze_that_ends_on_an_idle_battery_ends_with_its_first_report():
+    # An idle battery reports once in a few minutes, never several in a row.
+    feed = steady()
+    run(feed, START + 901, 900)
+    assert feed.push(SN, START + 2000) is None
+    assert feed.poll(SN, props(0), power_w=0, now=START + 2005) is False
+
+
+def test_changed_polls_end_a_freeze_while_our_push_connection_is_down():
+    feed = steady()
+    run(feed, START + 901, 900)
+    assert feed.poll(SN, props(500), power_w=500, now=START + 1815, listening=False) is False
+
+
 def test_without_pushes_the_first_changed_poll_ends_the_freeze():
     feed = LiveFeedMonitor()
     run(feed, START, 1500)
@@ -266,7 +280,7 @@ def test_live_readings_carry_no_notice(stuck_monitor):
     assert status["data_stuck"] is None and status["connection_status"] == "connected"
 
 
-def test_a_confirmed_freeze_uses_the_earlier_start(stuck_monitor):
+def test_a_confirmed_freeze_without_feed_evidence_still_has_a_start(stuck_monitor):
     cloud = stuck_cloud()
     cloud["devices_telemetry"][SN]["measurement_health"] = {"suspect": True, "unchanged_since": 640}
     stuck_monitor.state.last_cloud_meta = cloud
@@ -276,39 +290,7 @@ def test_a_confirmed_freeze_uses_the_earlier_start(stuck_monitor):
     assert stuck_monitor._data_stuck(SN) == {"since": 640.0, "last_real_ts": 640.0}
 
 
-def test_old_readings_are_set_aside_and_kept_out_of_learning(stuck_monitor):
-    energy = stuck_monitor.state.energy
-    for ts in range(480, 961, 60):
-        energy.record(SN, ts, 0, 484, 44)
-    stuck_monitor._sync_measurement_quality(1000)
-    with energy._conn() as c:
-        kept = [row[0] for row in c.execute("SELECT bucket FROM samples ORDER BY bucket")]
-        assert max(kept) < 600
-        assert tuple(c.execute("SELECT start_ts,end_ts,status FROM measurement_incidents").fetchone()) == (
-            600, 1020, "quarantined")
-        assert tuple(c.execute("SELECT start_ts,end_ts,status FROM learning_exclusions").fetchone()) == (
-            600, 1020, "excluded")
-        assert c.execute("SELECT COUNT(*) FROM measurement_quarantine WHERE table_name='samples'").fetchone()[0] > 0
-    # Undo brings the rows back unchanged.
-    energy.restore_measurements(SN, 600)
-    with energy._conn() as c:
-        assert max(row[0] for row in c.execute("SELECT bucket FROM samples")) >= 900
-
-
-def test_one_freeze_stays_one_incident_when_it_is_confirmed_later(stuck_monitor):
-    stuck_monitor._sync_measurement_quality(1000)
-    cloud = stuck_cloud()
-    cloud["devices_telemetry"][SN]["measurement_health"] = {"suspect": True, "unchanged_since": 100}
-    stuck_monitor.state.last_cloud_meta = cloud
-    stuck_monitor._sync_measurement_quality(5000)
-    with stuck_monitor.state.energy._conn() as c:
-        assert [tuple(r) for r in c.execute("SELECT start_ts,end_ts FROM measurement_incidents")] == [(600, 5040)]
-    stuck_monitor.state.last_cloud_meta = stuck_cloud(stuck_since=None)
-    stuck_monitor._sync_measurement_quality(5060)
-    assert stuck_monitor.state.stuck_synced == {}
-
-
-async def test_the_poll_loop_stores_nothing_while_stuck_but_still_checks_rules(stuck_monitor, monkeypatch):
+async def test_the_poll_loop_goes_on_for_the_planner_and_the_rules_while_stuck(stuck_monitor, monkeypatch):
     m = stuck_monitor
     cloud = stuck_cloud()
     telemetry = cloud["devices_telemetry"][SN]["telemetry"]
@@ -325,17 +307,9 @@ async def test_the_poll_loop_stores_nothing_while_stuck_but_still_checks_rules(s
     monkeypatch.setattr(m.asyncio, "sleep", stop)
     with pytest.raises(m.asyncio.CancelledError):
         await m.poll_loop()
-    assert recorded == []
-    assert list(m.state.history) == []          # nor on the live chart
+    assert len(recorded) == 1                   # as before the notice existed
+    assert list(m.state.history) == []          # but not drawn as live
     assert evaluated and evaluated[0][SN] == 44
-
-
-def test_a_full_charge_does_not_take_a_stuck_feed_for_quiet_packs(stuck_monitor):
-    m, now, packs = stuck_monitor, 50_000.0, [{"deviceSn": "PACK", "rb": 60}]
-    m.state.energy.record_battery_packs(SN, packs, ts=int(now - m.full_charge.PACK_QUIET_S - 60))
-    assert m._full_charge_run_watch(SN, {"started_ts": 1.0}, now) == (None, None)
-    m.state.last_cloud_meta = stuck_cloud(stuck_since=None)
-    assert m._full_charge_run_watch(SN, {"started_ts": 1.0}, now)[0] == now - m.full_charge.PACK_QUIET_S - 60
 
 
 def test_the_overview_and_the_phone_summary_lead_with_the_stuck_cloud(stuck_monitor):
@@ -343,3 +317,142 @@ def test_the_overview_and_the_phone_summary_lead_with_the_stuck_cloud(stuck_moni
     summary = stuck_monitor.api_app_summary()
     assert summary["headline"]["title"].startswith("Jackery's cloud is stuck. Last real reading")
     assert summary["connection"] == "error"
+
+
+# ---- what happens to the readings -------------------------------------
+
+def rows(energy, query, *args):
+    with energy._conn() as c:
+        return [tuple(row) for row in c.execute(query, args)]
+
+
+def buckets(energy):
+    return [row[0] for row in rows(energy, "SELECT bucket FROM samples ORDER BY bucket")]
+
+
+def incidents(energy):
+    return rows(energy, "SELECT start_ts,end_ts,status FROM measurement_incidents ORDER BY start_ts")
+
+
+def confirm(cloud, unchanged_since=640):
+    cloud["devices_telemetry"][SN]["measurement_health"] = {"suspect": True, "unchanged_since": unchanged_since}
+    return cloud
+
+
+@pytest.fixture
+def recorded(stuck_monitor):
+    for ts in range(300, 1201, 60):
+        stuck_monitor.state.energy.record(SN, ts, 0, 484, 44)
+        stuck_monitor.state.energy.record(SN, ts + 30, 0, 484, 44)
+    return stuck_monitor
+
+
+def test_the_planner_sees_the_same_readings_with_and_without_the_notice(recorded):
+    energy = recorded.state.energy
+    before = energy.planning_evidence(SN, now_ts=1200)
+    assert len(before["power"]) >= 10
+    recorded._sync_measurement_quality(1190)
+    assert energy.planning_evidence(SN, now_ts=1200) == before
+    # Nor may the end of the freeze change it, until nothing looks back that far.
+    recorded.state.last_cloud_meta = stuck_cloud(stuck_since=None)
+    for later in (1260, 3000, 1200 + 9000):
+        recorded._sync_measurement_quality(later)
+        assert energy.planning_evidence(SN, now_ts=1200) == before
+    assert incidents(energy) == []
+
+
+def test_the_wait_is_longer_than_the_planner_looks_back(monitor):
+    # Two hours, half an hour of slack and two minutes (planning_evidence).
+    energy = monitor.state.energy
+    now = 100_000
+    for back in (monitor.FROZEN_SETTLE_S, monitor.FROZEN_SETTLE_S + 60):
+        energy.record(SN, now - back, 0, 484, 44)
+    assert energy.planning_evidence(SN, now_ts=now)["cumulative_power"] == []
+
+
+def test_learning_skips_the_freeze_at_once_and_its_readings_go_later(recorded):
+    energy = recorded.state.energy
+    recorded._sync_measurement_quality(1000)
+    assert rows(energy, "SELECT start_ts,end_ts,status FROM learning_exclusions") == [(600, 1020, "excluded")]
+    assert max(buckets(energy)) == 1200
+    recorded.state.last_cloud_meta = stuck_cloud(stuck_since=None)
+    recorded._sync_measurement_quality(1020 + recorded.FROZEN_SETTLE_S - 60)
+    assert incidents(energy) == []
+    recorded._sync_measurement_quality(1020 + recorded.FROZEN_SETTLE_S)
+    assert incidents(energy) == [(600, 1020, "quarantined")]
+    assert buckets(energy) == [300, 360, 420, 480, 540, 1020, 1080, 1140, 1200]
+    energy.restore_measurements(SN, 600)
+    assert buckets(energy) == list(range(300, 1201, 60))
+    recorded._sync_measurement_quality(1020 + recorded.FROZEN_SETTLE_S + 600)
+    assert incidents(energy) == [(600, 1020, "restored")]
+
+
+def test_a_monitor_restart_in_a_freeze_continues_the_noted_period(recorded):
+    recorded._sync_measurement_quality(1000)
+    recorded.state.stuck_synced.clear()
+    recorded._sync_measurement_quality(1100)
+    assert rows(recorded.state.energy, "SELECT start_ts,end_ts FROM frozen_periods") == [(600, 1140)]
+
+
+def test_a_confirmed_freeze_is_set_aside_at_once_as_one_incident(recorded):
+    energy = recorded.state.energy
+    recorded._sync_measurement_quality(1000)
+    recorded.state.last_cloud_meta = confirm(stuck_cloud(), unchanged_since=400)
+    recorded._sync_measurement_quality(1060)
+    assert incidents(energy) == [(600, 1080, "quarantined")]
+    assert rows(energy, "SELECT * FROM frozen_periods") == []
+    # A restart, and a detector that has another idea of the start.
+    recorded.state.stuck_synced.clear()
+    recorded.state.last_cloud_meta = confirm(stuck_cloud(stuck_since=None), unchanged_since=400)
+    recorded._sync_measurement_quality(1130)
+    assert incidents(energy) == [(600, 1140, "quarantined")]
+    assert 540 in buckets(energy)
+    assert energy.restore_measurements(SN, 600)["restored_rows"] > 0
+
+
+def test_a_freeze_that_is_no_longer_confirmed_is_noted_from_there(recorded):
+    energy = recorded.state.energy
+    recorded.state.last_cloud_meta = confirm(stuck_cloud())
+    recorded._sync_measurement_quality(1000)
+    recorded.state.last_cloud_meta = stuck_cloud()
+    recorded._sync_measurement_quality(1190)
+    assert rows(energy, "SELECT start_ts,end_ts FROM frozen_periods") == [(1020, 1200)]
+    recorded.state.last_cloud_meta = stuck_cloud(stuck_since=None)
+    recorded._sync_measurement_quality(1200 + recorded.FROZEN_SETTLE_S)
+    assert incidents(energy) == [(600, 1020, "quarantined"), (1020, 1200, "quarantined")]
+    energy.restore_measurements(SN, 1020)
+    energy.restore_measurements(SN, 600)
+    assert buckets(energy) == list(range(300, 1201, 60))
+
+
+def test_readings_a_person_restored_are_left_alone_for_the_rest_of_the_freeze(recorded):
+    energy = recorded.state.energy
+    recorded.state.last_cloud_meta = confirm(stuck_cloud())
+    recorded._sync_measurement_quality(1000)
+    energy.restore_measurements(SN, 600)
+    recorded._sync_measurement_quality(1070)
+    recorded._sync_measurement_quality(1190)
+    assert incidents(energy) == [(600, 1020, "restored")]
+    assert buckets(energy) == list(range(300, 1201, 60))
+
+
+def test_settling_leaves_an_incident_marked_by_hand_as_it_is(recorded):
+    energy = recorded.state.energy
+    recorded._sync_measurement_quality(1190)
+    energy.quarantine_measurements(SN, 720, 840, reason="by hand")
+    recorded.state.last_cloud_meta = stuck_cloud(stuck_since=None)
+    recorded._sync_measurement_quality(1200 + recorded.FROZEN_SETTLE_S)
+    assert [row[:2] for row in incidents(energy)] == [(600, 720), (720, 840), (840, 1200)]
+    for start in (720, 840, 600):
+        energy.restore_measurements(SN, start)
+    assert buckets(energy) == list(range(300, 1201, 60))
+
+
+def test_a_failure_to_mark_readings_never_stops_the_poll_loop(recorded, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise ValueError("quarantined history changed; refusing to discard new values")
+    for name in ("note_frozen_period", "quarantine_frozen_period", "settle_frozen_periods"):
+        monkeypatch.setattr(recorded.state.energy, name, broken)
+    recorded._sync_measurement_quality(1000)
+    recorded.state.last_cloud_meta = confirm(stuck_cloud())
+    recorded._sync_measurement_quality(1100)

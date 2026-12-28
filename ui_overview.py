@@ -239,8 +239,8 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
                 "title": "Jackery's cloud is stuck."
                          + (f" Last real reading {reading_time(last, now, tz)}." if last else ""),
                 "detail": ("The grid plug is on, but charging can't be confirmed from here. " if charging else "")
-                          + "The battery's own screen shows its real level. "
-                            "This clears by itself when new readings arrive."}
+                          + "The battery's own screen shows its real level. This usually clears by "
+                            "itself. If it lasts, check that the battery is on and has Wi-Fi."}
     full = full_charge or {}
     if decision is None or mode != "active":
         return {"state": "manual", "tone": "info",

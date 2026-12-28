@@ -15,7 +15,9 @@ Two rules, both only while power is flowing (an idle battery is quiet):
   freeze) has an unchanged snapshot under a larger load for UNCHANGED_S.
 
 A single message can slip through during a freeze, so a steady device is
-live again only after several within a short time.
+live again only after several within a short time. That needs a load: a
+battery with little to report, or one whose pushes cannot reach us, is live
+again at the first changed snapshot.
 """
 
 from __future__ import annotations
@@ -118,7 +120,7 @@ class LiveFeedMonitor:
         feed.last_poll = now
         if digest != feed.digest:
             feed.digest = digest
-            change = self._event(feed, now)
+            change = self._event(feed, now, certain=not listening or not power_w >= QUIET_MIN_W)
             feed.polls = 1
             self._save(force=False)
             return change
@@ -138,12 +140,12 @@ class LiveFeedMonitor:
         self._save(force=False)
         return None
 
-    def _event(self, feed: Feed, now: float) -> bool | None:
+    def _event(self, feed: Feed, now: float, *, certain: bool = False) -> bool | None:
         feed.last_event, feed.polls, feed.seen_live = now, 0, True
         if feed.stuck_since is None:
             return None
         feed.resuming.append(now)
-        if feed.steady and not _within(feed.resuming, now, RESUME_WINDOW_S):
+        if feed.steady and not certain and not _within(feed.resuming, now, RESUME_WINDOW_S):
             return None
         feed.stuck_since = None
         feed.resuming.clear()
