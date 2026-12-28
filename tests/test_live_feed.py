@@ -129,8 +129,14 @@ def test_an_unobserved_gap_starts_the_wait_over():
     # Paused or signed out for an hour: the silence was not watched.
     feed = steady()
     resumed = START + 901 + 3600
-    changes = run(feed, resumed, 900)
-    assert changes and changes[0][0] >= QUIET_S
+    first = [feed.poll(SN, props(908), power_w=484, now=resumed + second) for second in range(0, 285, 15)]
+    assert True not in first
+    # The same snapshot as before the gap must not count the gap as silence.
+    feed = steady()
+    held = props(480)
+    feed.poll(SN, held, power_w=484, now=START + 910)
+    late = [(second, feed.poll(SN, held, power_w=484, now=resumed + second)) for second in range(0, 900, 15)]
+    assert next(second for second, change in late if change) >= QUIET_S
 
 
 def test_a_restart_in_a_freeze_keeps_when_it_began(tmp_path):
@@ -310,8 +316,20 @@ async def test_the_poll_loop_stores_nothing_while_stuck_but_still_checks_rules(s
     with pytest.raises(m.asyncio.CancelledError):
         await m.poll_loop()
     assert recorded == []
+    assert list(m.state.history) == []          # nor on the live chart
     assert evaluated and evaluated[0][SN] == 44
 
 
 def test_a_full_charge_does_not_take_a_stuck_feed_for_quiet_packs(stuck_monitor):
-    assert stuck_monitor._full_charge_run_watch(SN, {"started_ts": 1.0}, 50_000.0) == (None, None)
+    m, now, packs = stuck_monitor, 50_000.0, [{"deviceSn": "PACK", "rb": 60}]
+    m.state.energy.record_battery_packs(SN, packs, ts=int(now - m.full_charge.PACK_QUIET_S - 60))
+    assert m._full_charge_run_watch(SN, {"started_ts": 1.0}, now) == (None, None)
+    m.state.last_cloud_meta = stuck_cloud(stuck_since=None)
+    assert m._full_charge_run_watch(SN, {"started_ts": 1.0}, now)[0] == now - m.full_charge.PACK_QUIET_S - 60
+
+
+def test_the_overview_and_the_phone_summary_lead_with_the_stuck_cloud(stuck_monitor):
+    assert stuck_monitor.api_v2_overview(SN)["headline"]["state"] == "data_stuck"
+    summary = stuck_monitor.api_app_summary()
+    assert summary["headline"]["title"].startswith("Jackery's cloud is stuck. Last real reading")
+    assert summary["connection"] == "error"
