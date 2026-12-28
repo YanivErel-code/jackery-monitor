@@ -37,6 +37,14 @@ def clock(ts: float, tz_offset_seconds: int) -> str:
     return f"{hour} {suffix}" if local.minute == 0 else f"{hour}:{local.minute:02d} {suffix}"
 
 
+def reading_time(ts: float, now: float, tz_offset_seconds: int) -> str:
+    """When a reading was taken, with the day once the time alone is unclear."""
+    text = clock(int(ts) // 60 * 60, tz_offset_seconds)
+    if now - ts < 12 * HOUR_S:
+        return text
+    return datetime.fromtimestamp(ts + tz_offset_seconds, tz=timezone.utc).strftime("%a ") + text
+
+
 def money(rate: float) -> str:
     return f"${rate:.2f}"
 
@@ -216,13 +224,23 @@ def _names(lg: dict, aliases: dict[str, str]) -> str:
 def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[dict],
              now: float, plan: dict, tz: int, aliases: dict[str, str],
              charging: bool, until_ts: float | None = None,
-             full_charge: dict | None = None) -> dict:
+             full_charge: dict | None = None, data_stuck: dict | None = None) -> dict:
     """One sentence for "is it OK and what happens next", plus a supporting line.
 
     `charging` is whether the plug is on by what it last confirmed (see
     `shown_states`) and `until_ts` when the charge in progress is planned to end.
     `full_charge` is the periodic full charge's status (full_charge.public).
+    `data_stuck` is set while the cloud repeats an old reading: nothing else
+    can be said about the battery then, so it comes first.
     """
+    if data_stuck:
+        last = _num(data_stuck.get("last_real_ts"))
+        return {"state": "data_stuck", "tone": "warn",
+                "title": "Jackery's cloud is stuck."
+                         + (f" Last real reading {reading_time(last, now, tz)}." if last else ""),
+                "detail": ("The grid plug is on, but charging can't be confirmed from here. " if charging else "")
+                          + "The battery's own screen shows its real level. "
+                            "This clears by itself when new readings arrive."}
     full = full_charge or {}
     if decision is None or mode != "active":
         return {"state": "manual", "tone": "info",
@@ -362,7 +380,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
                    appliance_aliases: dict[str, str] | None = None,
                    activity_since: float | None = None,
                    full_charge: dict | None = None,
-                   full_charge_events=None) -> dict[str, Any]:
+                   full_charge_events=None,
+                   data_stuck: dict | None = None) -> dict[str, Any]:
     snapshot = snapshot or {}
     aliases = appliance_aliases or {}
     tz = tz_offset_seconds
@@ -428,7 +447,7 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
         "headline": headline(mode=mode, decision=decision, snapshot=snapshot, blocks=blocks,
                              now=now, plan=cost_plan, tz=tz, aliases=aliases,
                              charging=charging, until_ts=charging_until,
-                             full_charge=full_charge),
+                             full_charge=full_charge, data_stuck=data_stuck),
         "battery": {
             "soc_pct": soc,
             "capacity_wh": capacity,
@@ -462,8 +481,9 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
             "charge_not_before_ts": lg.get("charge_not_before_ts"),
             "monitoring_degraded": bool(lg.get("monitoring_degraded")),
         },
-        "verification": {key: (snapshot.get("charge_verification") or {}).get(key)
-                         for key in ("status", "waiting_on")},
+        "verification": ({"status": "telemetry_unavailable", "waiting_on": None} if data_stuck else
+                         {key: (snapshot.get("charge_verification") or {}).get(key)
+                          for key in ("status", "waiting_on")}),
         "projection": projection(snapshot, blocks, now, soc) if mode == "active" else [],
         "grid_today": grid_today(cost_plan, hourly_rows, day_start, tz),
         "activity": merge_activity(activity(decision_rows, tz, since_ts=activity_since),

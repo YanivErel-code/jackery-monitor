@@ -563,3 +563,27 @@ def test_a_full_charge_stopped_because_the_packs_went_quiet_is_titled_so(config)
         full = {"enabled": True, "state": "could_not_finish", "failed_ts": 1_800_000_000, "reason": reason}
         alert = alerts.conditions(_facts(full_charge=full), config)["full_charge_failed"]
         assert alert.title == "Full charge stopped: 100% could not be confirmed (pack readings missing)"
+
+
+STUCK_HEADLINE = {"state": "data_stuck", "tone": "warn",
+                  "title": "Jackery's cloud is stuck. Last real reading 7:58 PM.",
+                  "detail": "The battery's own screen shows its real level."}
+
+
+def test_a_stuck_cloud_uses_the_lost_contact_alert_and_no_other():
+    config = alerts.default_config()
+    found = alerts.conditions({"headline": STUCK_HEADLINE, "connection": "error", "soc_pct": 44}, config)
+    assert set(found) == {"offline"}
+    assert found["offline"].title == "No live data from the battery"
+    assert "7:58 PM" in found["offline"].message
+    assert found["offline"].delay_s == 15 * 60
+
+
+def test_the_lock_screen_card_claims_nothing_on_old_numbers():
+    summary = {"headline": STUCK_HEADLINE, "charging_now": True,
+               "battery": {"soc_pct": 44}, "power": {"grid_w": 0, "solar_w": 900, "output_w": 484}}
+    card = alerts.live_content(summary)
+    assert (card["state"], card["status"], card["untilTs"]) == ("data_stuck", "No live data", None)
+    # Plug off: old solar watts must not start a "Running on solar" card.
+    assert alerts.live_content({**summary, "charging_now": False}) is None
+    assert alerts.live_content({**summary, "charging_now": False}, final=True)["status"] == "No live data"

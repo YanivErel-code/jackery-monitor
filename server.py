@@ -194,6 +194,8 @@ class AppState:
         self.ws_clients: dict[WebSocket, dict[str, str | None]] = {}
         self.last_source: str | None = None
         self.last_cloud_meta: dict | None = None
+        # Frozen readings already set aside, per device: (start, end).
+        self.stuck_synced: dict[str, tuple[float, int]] = {}
         self.account_generation = 0
         # Per-expansion-battery cache. Refreshed every BATTERY_PACK_REFRESH_S
         # by the poll loop so the UI gets near-realtime per-pack SOC without
@@ -515,6 +517,8 @@ async def poll_loop() -> None:
                     # method vs. the configured car_load_w.
                     diverted_w = _solar_charge_current_diverted_w(
                         sn, current_output_w=float(t.get("output_power_w") or 0))
+                    if _data_stuck(sn):
+                        continue            # an old reading is not a new sample
                     state.energy.record(
                         sn, ts,
                         float(t.get("input_power_w") or 0),
@@ -561,7 +565,7 @@ async def poll_loop() -> None:
                 # Append a live sample once per LIVE_CHART_INTERVAL_S so the
                 # chart's x-axis spacing is stable (the bridge poll cadence
                 # is independent and faster).
-                if (not status_dict.get("measurement_suspect") and not _measurement_suspect(dev_sn)
+                if (not status_dict.get("measurement_suspect") and not _data_stuck(dev_sn)
                         and not _is_home_device(dev_sn)
                         and ts - state.last_history_ts >= LIVE_CHART_INTERVAL_S):
                     state.history.append({
@@ -782,18 +786,62 @@ def _measurement_suspect(device_sn: str | None) -> bool:
                     and (state.last_status or {}).get("measurement_suspect")))
 
 
+def _data_stuck(device_sn: str | None) -> dict[str, float | None] | None:
+    """While Jackery's cloud repeats an old snapshot: when that began and the
+    latest real reading. None while readings are live. The bridge notices
+    within minutes (live_feed); a freeze confirmed from missing energy
+    (measurement_health) counts too. This decides what is shown and which
+    readings are kept. Charging decisions still wait for the confirmed kind."""
+    if not device_sn or _is_home_device(device_sn):
+        return None
+    entry = ((state.last_cloud_meta or {}).get("devices_telemetry") or {}).get(device_sn) or {}
+
+    def stamp(value: object) -> float | None:
+        usable = isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0
+        return float(value) if usable else None
+
+    feed = entry.get("live_feed") or {}
+    since = stamp(feed.get("stuck_since"))
+    suspect = _measurement_suspect(device_sn)
+    if since is None and not suspect:
+        return None
+    unchanged = stamp((entry.get("measurement_health") or {}).get("unchanged_since")) if suspect else None
+    began = min((ts for ts in (since, unchanged) if ts is not None), default=None)
+    last_real = stamp(feed.get("last_real_ts")) if since is not None else None
+    return {"since": began, "last_real_ts": last_real or unchanged}
+
+
+def _data_stuck_text(stuck: dict[str, float | None]) -> str:
+    last = stuck.get("last_real_ts")
+    if not last:
+        return "Jackery's cloud is stuck. The readings here are old."
+    when = ui_overview.reading_time(last, time.time(), device_location.get_tz_offset() or 0)
+    return f"Jackery's cloud is stuck. Last real reading {when}."
+
+
 def _sync_measurement_quality(now: float) -> None:
     entries = (state.last_cloud_meta or {}).get("devices_telemetry") or {}
-    for device_sn, entry in entries.items():
-        if not _measurement_suspect(device_sn) or _is_home_device(device_sn):
+    for device_sn in entries:
+        stuck = _data_stuck(device_sn)
+        if stuck is None:
+            state.stuck_synced.pop(device_sn, None)
             continue
-        start = (entry.get("measurement_health") or {}).get("unchanged_since")
-        if (not isinstance(start, (int, float)) or isinstance(start, bool)
-                or not isfinite(start) or not 0 <= start <= now):
+        # An episode keeps the start it was first set aside from, so a longer
+        # freeze extends one incident instead of opening overlapping ones.
+        previous = state.stuck_synced.get(device_sn)
+        start = previous[0] if previous else stuck["since"]
+        if start is None or not 0 <= start <= now:
             start = now
         end = (int(now) // 60 + 1) * 60
-        result = state.energy.quarantine_measurements(
-            device_sn, start, end, reason="Confirmed frozen cloud measurements")
+        if previous == (start, end):
+            continue
+        reason = ("Confirmed frozen cloud measurements" if _measurement_suspect(device_sn)
+                  else "Jackery's cloud repeated an old snapshot")
+        result = state.energy.quarantine_measurements(device_sn, start, end, reason=reason)
+        # The hours at both ends keep some real minutes; no charge or drain
+        # rate may be learned across the gap between them.
+        state.energy.auto_exclude_learning_interval(device_sn, start, end, reason=reason)
+        state.stuck_synced[device_sn] = (start, end)
         if result["archived_rows"]:
             state.dashboard_cache.clear()
             state.today_dashboard_cache.clear()
@@ -1386,6 +1434,7 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
     result = {
         "connection_status": state.connection_status,
         "connection_error": state.connection_error,
+        "data_stuck": None,
         "device": device_info,
         "last_update_ts": state.last_update_ts,
         "telemetry": telemetry,
@@ -1403,9 +1452,12 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         "energy": energy,
         "inverter_watchdog": watchdog_state,
     }
-    if telemetry and telemetry.get("measurement_suspect"):
-        result.update(connection_status="error",
-                      connection_error="Frozen cloud measurements; automatic reconnection pending")
+    stuck = _data_stuck(view_sn) if telemetry else None
+    if stuck is None and telemetry and telemetry.get("measurement_suspect"):
+        stuck = {"since": None, "last_real_ts": None}
+    if stuck:
+        result.update(connection_status="error", connection_error=_data_stuck_text(stuck),
+                      data_stuck=stuck)
     # A worker may have waited on history while the cloud account changed.
     # Never combine the previous account's readings with new Home metadata.
     # The next live tick will populate the new account's complete snapshot.
@@ -1413,7 +1465,7 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         result.update(
             device=None, telemetry=None, history=[], energy=None,
             battery_packs=[], battery_packs_meta=None, cloud=None,
-            inverter_watchdog=None, source=None, last_update_ts=None,
+            inverter_watchdog=None, source=None, last_update_ts=None, data_stuck=None,
             connection_status=state.connection_status,
             connection_error=state.connection_error,
         )
@@ -2813,7 +2865,11 @@ def _full_charge_run_watch(device_sn: str, run: dict, now: float) -> tuple[float
     """(packs_quiet_since, charger_idle_since) for a run that is charging:
     the last pack reading when the packs have stopped reporting (none for
     PACK_QUIET_S), and when the battery stopped taking charge since the run
-    (re)started, from the minute samples. (None, None) while packs report."""
+    (re)started, from the minute samples. (None, None) while packs report,
+    and while the cloud repeats an old snapshot: no rows are kept then, which
+    says nothing about the packs."""
+    if _data_stuck(device_sn):
+        return None, None
     with state.energy._conn() as connection:
         last_pack = connection.execute(
             "SELECT MAX(ts) FROM battery_packs WHERE parent_sn=? AND ts<=?", (device_sn, now)).fetchone()[0]
@@ -5967,7 +6023,8 @@ def api_v2_overview(device_sn: str | None = None):
         hourly_rows=hourly, day_start=day_start, appliance_aliases=aliases,
         activity_since=now - 24 * 3600,
         full_charge=_full_charge_public(device_sn),
-        full_charge_events=_full_charge_events(device_sn, now))
+        full_charge_events=_full_charge_events(device_sn, now),
+        data_stuck=_data_stuck(device_sn))
     # Lets an open page notice a deploy and reload itself.
     return {**overview, "ui_build": ui_build()}
 

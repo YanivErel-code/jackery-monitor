@@ -64,6 +64,7 @@ from pathlib import Path
 from Crypto.Cipher import AES
 
 from frozen_telemetry import FrozenTelemetryDetector
+from live_feed import LiveFeedMonitor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -553,6 +554,8 @@ class State:
         self.soc_revision_by_sn: dict[str, int] = {}
         self.frozen_telemetry = FrozenTelemetryDetector(
             state_path=Path(_creds_file_path()).with_name("measurement-health.json"))
+        self.live_feed = LiveFeedMonitor(
+            state_path=Path(_creds_file_path()).with_name("live-feed.json"))
         self.cache_generation = 0
         # Per-expansion-battery state, keyed by parent (host) device SN.
         # Updated in real-time from MQTT SubDevicePropertyChange pushes.
@@ -762,7 +765,28 @@ def _merge_cloud_properties(device_sn: str, props: dict, *, source: str,
     state.telemetry_by_sn[device_sn] = telemetry
     state.ts_by_sn[device_sn] = received_at
     _observe_cloud_measurements(device_sn)
+    if not home:
+        _observe_live_feed(device_sn, props, telemetry, source=source, now=received_at)
     return raw
+
+
+def _observe_live_feed(device_sn: str, props: dict, telemetry: dict, *,
+                       source: str, now: float) -> None:
+    """Notice a cloud that answers with the same old snapshot (live_feed)."""
+    if source == "mqtt":
+        change = state.live_feed.push(device_sn, now)
+    else:
+        power_w = max(float(telemetry.get(key) or 0) for key in ("input_power_w", "output_power_w"))
+        change = state.live_feed.poll(device_sn, props, power_w=power_w, now=now)
+    if change is None:
+        return
+    if change:
+        since = state.live_feed.health(device_sn)["stuck_since"] or now
+        event("warn", "watchdog",
+              f"Jackery's cloud is stuck: same reading for {(now - since) / 60:.0f} min [{device_sn[-6:]}]",
+              device_sn=device_sn)
+    else:
+        event("info", "watchdog", f"Live readings are back [{device_sn[-6:]}]", device_sn=device_sn)
 
 
 def _observe_cloud_measurements(device_sn: str) -> None:
@@ -829,6 +853,7 @@ def _clear_device_caches(device_sn: str | None = None, *, forget_measurements: b
     """Forget telemetry and provenance together on account/device reset."""
     if forget_measurements:
         state.frozen_telemetry.forget(device_sn)
+        state.live_feed.forget(device_sn)
     state.cache_generation += 1
     maps = [state.props_raw_by_sn, state.telemetry_by_sn, state.ts_by_sn,
             state.soc_source_ts_by_sn, state.soc_source_by_sn, state.soc_revision_by_sn,
@@ -1355,6 +1380,7 @@ def merged_poll() -> dict:
             "telemetry": ({**state.telemetry_by_sn[sn], "measurement_suspect": True}
                           if sn in frozen_devices else state.telemetry_by_sn.get(sn)),
             "measurement_health": state.frozen_telemetry.health(sn, now),
+            "live_feed": state.live_feed.health(sn),
             "ts": state.ts_by_sn.get(sn),
             "soc_source_ts": state.soc_source_ts_by_sn.get(sn),
             "soc_source": state.soc_source_by_sn.get(sn),
@@ -1767,6 +1793,7 @@ async def main() -> None:
         finally:
             log.info("Shutting down bridge...")
             state.frozen_telemetry.flush()
+            state.live_feed.flush()
             for t in bg:
                 t.cancel()
             if state.cloud_client:

@@ -487,3 +487,30 @@ def test_full_charge_moments_join_the_activity_list():
     out = _overview(full_charge_events=events, activity_since=NOW - 86400)
     assert [e["title"] for e in out["activity"]].count("Battery full (100%)") == 1
     assert out["activity"][0]["ts"] == NOW - 3600
+
+
+STUCK = {"since": NOW - 3600, "last_real_ts": NOW - 3600}
+
+
+def test_a_stuck_cloud_comes_before_a_false_not_charging_warning():
+    snapshot = _snapshot(charge_verification={"status": "not_charging"})
+    decision = _decision(action="on")
+    assert _overview(decision, snapshot)["headline"]["state"] == "not_charging"
+    out = _overview(decision, snapshot, data_stuck=STUCK)
+    assert out["headline"]["state"] == "data_stuck"
+    assert out["headline"]["tone"] == "warn"
+    assert out["headline"]["title"] == "Jackery's cloud is stuck. Last real reading 1:35 PM."
+    assert "cable" not in out["headline"]["detail"]
+    assert out["headline"]["detail"].startswith("The grid plug is on, but charging can't be confirmed from here.")
+    assert out["verification"] == {"status": "telemetry_unavailable", "waiting_on": None}
+
+
+def test_a_stuck_cloud_is_told_in_every_mode_and_without_a_known_time():
+    out = _overview(config={**CONFIG, "mode": "off"}, data_stuck={"since": NOW - 900, "last_real_ts": None})
+    assert out["headline"]["title"] == "Jackery's cloud is stuck."
+    assert "grid plug" not in out["headline"]["detail"]
+
+
+def test_an_older_reading_names_its_day():
+    assert ui_overview.reading_time(NOW - 3600, NOW, TZ) == "1:35 PM"
+    assert ui_overview.reading_time(NOW - 20 * 3600, NOW, TZ) == "Thu 6:35 PM"
