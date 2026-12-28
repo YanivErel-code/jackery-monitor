@@ -101,9 +101,12 @@ class LiveFeedMonitor:
             feed.steady = True
         return self._event(feed, now)
 
-    def poll(self, device_sn: str, props: dict, *, power_w: float, now: float) -> bool | None:
+    def poll(self, device_sn: str, props: dict, *, power_w: float, now: float,
+             listening: bool = True) -> bool | None:
         """A successful reply from the cloud with its whole snapshot. Returns
-        True when the feed just got stuck, False when it just came back."""
+        True when the feed just got stuck, False when it just came back.
+        `listening` is False while our own push connection is down: missing
+        pushes then say nothing about the battery."""
         digest = _digest(props)
         feed = self._feeds.get(device_sn)
         if feed is None or now < feed.last_poll - MAX_POLL_GAP_S:   # new, or the clock was set back
@@ -122,7 +125,7 @@ class LiveFeedMonitor:
         feed.polls += 1
         flowing = power_w if math.isfinite(power_w) else 0.0
         if feed.stuck_since is None:
-            if flowing < QUIET_MIN_W:
+            if flowing < QUIET_MIN_W or not listening:
                 feed.steady = False     # silence says nothing until it pushes again
             wait_s, min_w = ((QUIET_S, QUIET_MIN_W) if feed.steady
                              else (UNCHANGED_S, UNCHANGED_MIN_W))

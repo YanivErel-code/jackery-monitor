@@ -554,6 +554,11 @@ class JackeryCloudClient:
         ct = cipher.encrypt(pad(username.encode("utf-8"), AES.block_size))
         return username, base64.b64encode(ct).decode()
 
+    @property
+    def push_connected(self) -> bool:
+        """Whether the push (MQTT) connection to the cloud is up."""
+        return self._mqtt is not None and bool(self._mqtt.is_connected())
+
     async def _ensure_mqtt(self):
         """Lazy-connect on first command. Reconnects automatically thereafter."""
         if self._mqtt is not None and self._mqtt.is_connected():

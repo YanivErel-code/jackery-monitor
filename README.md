@@ -919,6 +919,19 @@ recording new energy/chart samples, pack snapshots, or generating forecasts and
 smart/solar/independent SOC-rule decisions from those suspect values. Existing
 plug states are not blindly toggled merely because measurements are suspect.
 
+That proof takes more than an hour on a large system, so a faster check
+(`live_feed.py`) decides what is **shown and recorded**. A battery that was
+sending updates every few seconds counts as stuck when none has arrived for
+five minutes, the polled snapshot has not changed in any field, and at least
+100 W is flowing. Without pushes to go by (for example after a restart), it
+takes 20 unchanged minutes at 200 W or more. An idle battery, a paused or
+taken-over session and a lost push connection of our own do not count. While
+stuck, the dashboard says "Jackery's cloud is stuck" with the time of the last
+real reading, the "lost contact" phone alert uses the same words, and readings
+from that moment on are quarantined and excluded from learning, reversibly.
+Several live updates in a row clear it. Smart-charge, solar and SOC rules do
+not use this faster signal; they still act only on the confirmed freeze above.
+
 For a device with user-confirmed battery-side AC metering, set the per-device
 smart-charge config `ac_input_excludes_load: true` and `ac_supply_limit_w` to its
 shared outlet limit (1,750 W for the reviewed Explorer 5000 Plus). During AC

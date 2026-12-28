@@ -63,6 +63,17 @@ def test_changing_polls_keep_the_feed_live_when_pushes_stop():
     assert feed.health(SN)["stuck_since"] is None
 
 
+def test_missing_pushes_say_nothing_while_our_own_push_connection_is_down():
+    feed = steady()
+    out = [feed.poll(SN, props(), power_w=484, now=START + 901 + second, listening=False)
+           for second in range(0, 900, 15)]
+    assert True not in out
+    # The slower rule still applies: a large load, unchanged for 20 minutes.
+    later = [feed.poll(SN, props(), power_w=484, now=START + 1801 + second, listening=False)
+             for second in range(0, 600, 15)]
+    assert True in later
+
+
 def test_any_changed_field_counts_as_a_live_reading():
     feed = steady()
     run(feed, START + 901, 240)
@@ -184,6 +195,9 @@ def test_the_bridge_reports_a_frozen_cloud_long_before_the_energy_proof(bridge, 
     clock = [START]
     monkeypatch.setattr(bridge.time, "time", lambda: clock[0])
     bridge.state.cloud_devices = [{"device_sn": SN, "model_code": 13}]
+    bridge.state.cloud_client = SimpleNamespace(
+        push_connected=True, pack_cache_by_sn={}, pack_cache_ts_by_sn={},
+        pack_cache_source_by_sn={}, pack_cache_revision_by_sn={})
     for second in range(0, 900, 4):
         clock[0] = START + second
         bridge._merge_cloud_properties(SN, {"op": 480 + second % 9}, source="mqtt")

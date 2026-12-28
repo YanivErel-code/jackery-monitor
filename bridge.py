@@ -777,7 +777,8 @@ def _observe_live_feed(device_sn: str, props: dict, telemetry: dict, *,
         change = state.live_feed.push(device_sn, now)
     else:
         power_w = max(float(telemetry.get(key) or 0) for key in ("input_power_w", "output_power_w"))
-        change = state.live_feed.poll(device_sn, props, power_w=power_w, now=now)
+        change = state.live_feed.poll(device_sn, props, power_w=power_w, now=now,
+                                      listening=bool(state.cloud_client and state.cloud_client.push_connected))
     if change is None:
         return
     if change:
