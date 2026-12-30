@@ -19,6 +19,10 @@ PROJECTION_HOURS = 30
 RATE_LOOKBACK_HOURS = 6     # the battery chart shows this much history
 DEFAULT_CHARGE_EFFICIENCY = 0.87
 MAX_ACTIVITY = 8
+# The manual hold's switch and the page it is on, as the dashboard names them
+# (web/v2_rules.js, web/v2.html).
+MANUAL_HOLD_SWITCH = "Hold charging now"
+RULES_PAGE = "Rules & plugs"
 
 
 def _num(value, default=None):
@@ -141,6 +145,11 @@ def projection(snapshot: dict, blocks: list[dict], now: float, soc_pct: float | 
     return points
 
 
+def _held(row: dict) -> bool:
+    """The interlock had the plug off on this decision row."""
+    return str(row.get("reason") or "").startswith("LG ")
+
+
 def shown_states(rows) -> list[str]:
     """What to show for each decision row, oldest first: "hold", "charging" or "idle".
 
@@ -156,7 +165,7 @@ def shown_states(rows) -> list[str]:
     states, state = [], "idle"
     for row in rows or []:
         action = row.get("action")
-        if str(row.get("reason") or "").startswith("LG "):
+        if _held(row):
             state = "hold"              # the interlock has the plug off
         elif row.get("mode", "active") != "active":
             state = "idle"              # nothing is switched outside active mode
@@ -177,12 +186,19 @@ def activity(rows, tz_offset_seconds: int, since_ts: float | None = None) -> lis
     Give rows from before `since_ts` as well: only moments from `since_ts` on
     are listed, and a charge or hold already under way then is measured from
     its real start, not from the first row of the period.
+
+    A held row with `manual_hold` set was held by the "Hold charging now"
+    switch, not by an appliance, and the hold is worded as that: by the row
+    it starts with, and at its end by the last row that was held.
     """
     events: list[dict] = []
     previous = None
     run_start = None
+    manual = False              # the hold under way is the manual switch's
     rows = list(rows or [])
     for row, kind in zip(rows, shown_states(rows), strict=True):
+        if _held(row):
+            manual = bool(row.get("manual_hold"))
         if previous is None:
             previous, run_start = kind, row
             continue
@@ -198,11 +214,16 @@ def activity(rows, tz_offset_seconds: int, since_ts: float | None = None) -> lis
             events.append({"ts": ts, "kind": "charge_end", "title": "Charge finished", "detail": detail})
         if previous == "hold" and kind != "hold":
             minutes = round((ts - run_start["decided_at"]) / 60)
-            events.append({"ts": ts, "kind": "hold_end", "title": "Laundry finished",
+            events.append({"ts": ts, "kind": "hold_end",
+                           "title": f'"{MANUAL_HOLD_SWITCH}" ended' if manual else "Laundry finished",
                            "detail": f"Grid charging allowed again after {minutes} minutes on hold."})
         if kind == "charging":
             events.append({"ts": ts, "kind": "charge_start", "title": "Charge started",
                            "detail": str(row.get("reason") or "")[:140]})
+        elif kind == "hold" and manual:
+            events.append({"ts": ts, "kind": "hold_start",
+                           "title": f'Charging held: "{MANUAL_HOLD_SWITCH}" is on',
+                           "detail": f"The plug stays off until you turn that off in {RULES_PAGE}."})
         elif kind == "hold":
             events.append({"ts": ts, "kind": "hold_start", "title": "Charging held for laundry",
                            "detail": "The plug stays off while the washer or dryer runs."})
@@ -274,6 +295,14 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
         return {"state": "not_charging", "tone": "alert",
                 "title": "The plug is on but the battery isn't charging.",
                 "detail": "Check the charger cable and the plug in the garage."}
+    if lg.get("blocked_now") and lg.get("manual_hold"):
+        # The switch holds charging, not an appliance: nothing is running
+        # that will finish, so the only way out is the switch itself.
+        return {"state": "hold", "tone": "alert" if reserve_risk else "warn",
+                "title": f'Grid charging is on hold: "{MANUAL_HOLD_SWITCH}" is on.',
+                "detail": (f"The battery is on course to fall below the {reserve:.0f}% reserve while it "
+                           f"stays on. Turn it off in {RULES_PAGE}, or reduce other loads." if reserve_risk
+                           else f"Charging stays off until you turn that off in {RULES_PAGE}.")}
     if lg.get("blocked_now"):
         detail = []
         finish, resume = _num(lg.get("expected_finish_ts")), _num(lg.get("charge_not_before_ts"))
@@ -476,6 +505,8 @@ def build_overview(*, now: float, device_sn: str, decision: dict | None, snapsho
         "laundry": {
             "enabled": bool(config.get("lg_interlock_enabled")),
             "blocked": bool(lg.get("blocked_now")),
+            # The hold is the "Hold charging now" switch, not an appliance.
+            "manual_hold": bool(lg.get("blocked_now") and lg.get("manual_hold")),
             "names": _names(lg, aliases) if lg.get("blocked_now") else None,
             "expected_finish_ts": lg.get("expected_finish_ts"),
             "charge_not_before_ts": lg.get("charge_not_before_ts"),

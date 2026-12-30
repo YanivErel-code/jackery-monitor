@@ -95,6 +95,16 @@ limitations still apply; a major version is not a hardware safety guarantee.
   different build.
 
 ### Fixed
+- A manual hold ("Hold charging now") was worded as laundry: "Grid charging is
+  on hold while laundry runs", with the advice to pause the appliance, although
+  no appliance was running. The headline, and with it the phone's summary,
+  lock-screen card and alerts, now says `Grid charging is on hold: "Hold
+  charging now" is on.` and that charging stays off until it is turned off in
+  Rules & plugs; when the reserve is at risk it says to turn it off or reduce
+  other loads. The checks on the Charging page, the list of the last 24 hours,
+  the plan warnings and the classic page's plan say the same. A hold by a
+  running washer or dryer reads as before, and nothing about charging itself
+  has changed.
 - A dashboard left open past its Cloudflare sign-in said "Reconnecting…" for
   good, and the iPhone app had to be closed to get the sign-in back. The page
   now notices that the sign-in has run out and loads again, which brings it

@@ -514,3 +514,137 @@ def test_a_stuck_cloud_is_told_in_every_mode_and_without_a_known_time():
 def test_an_older_reading_names_its_day():
     assert ui_overview.reading_time(NOW - 3600, NOW, TZ) == "1:35 PM"
     assert ui_overview.reading_time(NOW - 20 * 3600, NOW, TZ) == "Thu 6:35 PM"
+
+
+# ---------- the manual hold ("Hold charging now") is not laundry ----------
+MANUAL_REASON = "LG 240 V interlock: manual reservation keeps 240 V available"
+# What lg_thinq.planning_context() saves while the switch is on: blocked, no
+# appliance running, no finish time.
+MANUAL_LG = {"blocked_now": True, "manual_hold": True, "reason": MANUAL_REASON,
+             "expected_finish_ts": None, "charge_not_before_ts": None, "timing_uncertain": True,
+             "soc_at_finish_pct": None, "appliances": [{"device_id": "d1", "activity": "off"}]}
+AT_RISK = {"scheduled_sunrise_soc_pct": 0.0, "scheduled_min_soc_pct": 0.0, "reserve_soc_pct": 5.0,
+           "plan_feasible": False, "warnings": ["Reserve 5% cannot be maintained by this plan"]}
+
+
+def test_a_manual_hold_names_the_switch_and_where_to_turn_it_off():
+    out = _overview(snapshot=_snapshot(lg_protection=MANUAL_LG, planned_intervals=[]),
+                    appliance_aliases={"d1": "Dryer"})
+    assert out["headline"] == {
+        "state": "hold", "tone": "warn",
+        "title": 'Grid charging is on hold: "Hold charging now" is on.',
+        "detail": "Charging stays off until you turn that off in Rules & plugs."}
+    assert out["laundry"]["blocked"] is True and out["laundry"]["manual_hold"] is True
+    assert out["laundry"]["charge_not_before_ts"] is None
+
+
+def test_a_manual_hold_with_the_reserve_at_risk_says_what_to_do_about_it():
+    head = _overview(snapshot=_snapshot(lg_protection=MANUAL_LG, schedule_projection=AT_RISK,
+                                        planned_intervals=[]))["headline"]
+    assert head == {
+        "state": "hold", "tone": "alert",
+        "title": 'Grid charging is on hold: "Hold charging now" is on.',
+        "detail": ("The battery is on course to fall below the 5% reserve while it stays on. "
+                   "Turn it off in Rules & plugs, or reduce other loads.")}
+    for wrong in ("laundry", "appliance", "runs"):
+        assert wrong not in head["title"] + head["detail"]
+
+
+def test_a_manual_hold_is_named_even_while_an_appliance_also_runs():
+    lg = {**MANUAL_LG, "appliances": [{"device_id": "d1", "activity": "active"}]}
+    head = _overview(snapshot=_snapshot(lg_protection=lg), appliance_aliases={"d1": "Dryer"})["headline"]
+    assert head["title"] == 'Grid charging is on hold: "Hold charging now" is on.'
+
+
+def test_an_appliance_hold_reads_as_before_with_the_flag_off():
+    # The same two holds as the tests near the top, with the flag a new
+    # planning context carries: an appliance is running, so it is false.
+    lg = {"blocked_now": True, "manual_hold": False, "expected_finish_ts": NOW + 1800,
+          "charge_not_before_ts": NOW + 2100, "soc_at_finish_pct": 8.5,
+          "appliances": [{"device_id": "d1", "activity": "active"}, {"device_id": "w1", "activity": "off"}]}
+    proj = {"scheduled_sunrise_soc_pct": 50.4, "scheduled_min_soc_pct": 8.3, "reserve_soc_pct": 10.0,
+            "plan_feasible": False, "warnings": ["Reserve 10% cannot be maintained by this plan"]}
+    out = _overview(snapshot=_snapshot(lg_protection=lg, schedule_projection=proj),
+                    appliance_aliases={"d1": "Dryer", "w1": "Washer"})
+    assert out["headline"] == {
+        "state": "hold", "tone": "alert",
+        "title": "Grid charging is on hold while the dryer runs.",
+        "detail": ("Expected to finish around 3:05 PM; charging can resume at 3:10 PM. "
+                   "The battery should be at about 8% by then. That is below the 10% reserve.")}
+    assert out["laundry"] == {"enabled": True, "blocked": True, "manual_hold": False, "names": "the dryer",
+                              "expected_finish_ts": NOW + 1800, "charge_not_before_ts": NOW + 2100,
+                              "monitoring_degraded": False}
+    untimed = {"blocked_now": True, "manual_hold": False, "expected_finish_ts": None,
+               "charge_not_before_ts": None, "appliances": [{"device_id": "d1", "activity": "active"}]}
+    head = _overview(snapshot=_snapshot(lg_protection=untimed, schedule_projection=proj, planned_intervals=[]),
+                     appliance_aliases={"d1": "Dryer"})["headline"]
+    assert head == {
+        "state": "hold", "tone": "alert",
+        "title": "Grid charging is on hold while the dryer runs.",
+        "detail": ("The battery is on course to fall below the 10% reserve before charging "
+                   "can resume. Pause the appliance or reduce other loads.")}
+    calm = _overview(snapshot=_snapshot(lg_protection=untimed), appliance_aliases={"d1": "Dryer"})["headline"]
+    assert calm == {"state": "hold", "tone": "warn",
+                    "title": "Grid charging is on hold while the dryer runs.", "detail": ""}
+
+
+def test_no_hold_has_no_manual_flag():
+    assert _overview()["laundry"]["manual_hold"] is False
+    # A context saved while the switch was on but nothing is blocked any more.
+    stale = {"blocked_now": False, "manual_hold": True, "appliances": []}
+    out = _overview(snapshot=_snapshot(lg_protection=stale))
+    assert out["laundry"]["manual_hold"] is False and out["headline"]["state"] == "scheduled"
+
+
+def test_the_list_words_a_manual_hold_as_the_switch_not_as_laundry():
+    def held(offset):
+        return _tick(offset, "off", reason=MANUAL_REASON, manual_hold=True)
+    rows = [_tick(0, "off", reason="waiting"), held(300),
+            _tick(600, "skip", executed=False, reason="awaiting fresh main SOC"),   # keeps the hold
+            held(900), _tick(11100, "off", reason="waiting")]
+    assert ui_overview.shown_states(rows) == ["idle", "hold", "hold", "hold", "idle"]
+    ended, started = ui_overview.activity(rows, TZ)
+    assert started == {"ts": int(NOW) + 300, "kind": "hold_start",
+                       "title": 'Charging held: "Hold charging now" is on',
+                       "detail": "The plug stays off until you turn that off in Rules & plugs."}
+    assert ended == {"ts": int(NOW) + 11100, "kind": "hold_end", "title": '"Hold charging now" ended',
+                     "detail": "Grid charging allowed again after 180 minutes on hold."}
+
+
+def test_the_list_words_a_laundry_hold_as_before():
+    dryer = "LG 240 V interlock: Dryer is ON / not confirmed OFF"
+    rows = [_tick(0, "off", reason="waiting"), _tick(300, "off", reason=dryer, manual_hold=False),
+            _tick(600, "off", reason=dryer), _tick(11100, "off", reason="waiting")]
+    ended, started = ui_overview.activity(rows, TZ)
+    assert started == {"ts": int(NOW) + 300, "kind": "hold_start", "title": "Charging held for laundry",
+                       "detail": "The plug stays off while the washer or dryer runs."}
+    assert ended == {"ts": int(NOW) + 11100, "kind": "hold_end", "title": "Laundry finished",
+                     "detail": "Grid charging allowed again after 180 minutes on hold."}
+
+
+def test_a_hold_that_changes_hands_ends_as_what_it_was_last():
+    dryer = "LG 240 V interlock: Dryer is ON / not confirmed OFF"
+    # The dryer starts it, the switch is turned on meanwhile and off again
+    # after the dryer has finished: one hold, begun by laundry, ended by hand.
+    rows = [_tick(0, "off", reason="waiting"), _tick(300, "off", reason=dryer, manual_hold=False),
+            _tick(600, "off", reason=MANUAL_REASON, manual_hold=True), _tick(900, "off", reason="waiting")]
+    assert [e["title"] for e in ui_overview.activity(rows, TZ)] == [
+        '"Hold charging now" ended', "Charging held for laundry"]
+    # The other way round: the switch goes off while the dryer still runs.
+    rows = [_tick(0, "off", reason="waiting"), _tick(300, "off", reason=MANUAL_REASON, manual_hold=True),
+            _tick(600, "off", reason=dryer, manual_hold=False), _tick(900, "off", reason="waiting")]
+    assert [e["title"] for e in ui_overview.activity(rows, TZ)] == [
+        "Laundry finished", 'Charging held: "Hold charging now" is on']
+
+
+def test_the_switch_and_page_are_named_as_the_dashboard_names_them():
+    import html
+    import re
+    from pathlib import Path
+    web = Path(__file__).resolve().parent.parent / "web"
+    assert f"label: '{ui_overview.MANUAL_HOLD_SWITCH}'" in (web / "v2_rules.js").read_text(encoding="utf-8")
+    shell = (web / "v2.html").read_text(encoding="utf-8")
+    # The menu entry (its full-width label) and the page's own heading.
+    entry = re.search(r'data-page="rules">.*?<span>(.*?)</span></a>', shell, re.S).group(1)
+    assert html.unescape(re.sub(r"<[^>]+>", "", entry)) == ui_overview.RULES_PAGE
+    assert f"<h1>{html.escape(ui_overview.RULES_PAGE)}</h1>" in shell

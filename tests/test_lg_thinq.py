@@ -1086,3 +1086,49 @@ async def test_failed_off_command_is_retried(lg, monkeypatch):
     assert not last_off
     await lg.enforce_once(lambda serial: True, last_off)
     assert "charge-plug" in last_off
+
+
+def test_planning_context_says_when_the_hold_is_the_manual_switch(lg, monkeypatch):
+    """A manual hold blocks with no appliance running, so what holds charging
+    is told as a plain flag: nobody has to read it out of the reason text."""
+    monkeypatch.setattr(lg.time, "time", lambda: 1000)
+    credentials = lg.save_credentials("thinqpat_" + "manual-hold-flag" * 3, "US")
+    lg.monitor.credential_stamp = lg.credential_stamp(credentials)
+    lg.monitor.devices = {
+        "dryer": {"device_id": "dryer", "alias": "Dryer", "activity": "off", "observed_at": 999},
+    }
+    config = {"lg_interlock_enabled": True, "lg_device_ids": ["dryer"]}
+    # Switch off, nothing running: no hold of either kind.
+    idle = lg.planning_context(config, now_ts=1000)
+    assert idle["blocked_now"] is False and idle["manual_hold"] is False
+    # Switch off, the dryer running: a hold, and not the manual one.
+    lg.monitor.devices["dryer"]["activity"] = "active"
+    laundry = lg.planning_context(config, now_ts=1000)
+    assert laundry["blocked_now"] is True and laundry["manual_hold"] is False
+    assert "Dryer" in laundry["reason"]
+    # Switch on: the manual hold, whether or not an appliance runs as well.
+    for activity in ("off", "active"):
+        lg.monitor.devices["dryer"]["activity"] = activity
+        manual = lg.planning_context({**config, "lg_manual_hold": True}, now_ts=1000)
+        assert manual["blocked_now"] is True and manual["manual_hold"] is True
+        assert manual["expected_finish_ts"] is None and manual["timing_uncertain"] is True
+    # Nothing chosen and no LG account: the switch still holds by itself.
+    bare = lg.planning_context({"lg_interlock_enabled": True, "lg_manual_hold": True}, now_ts=1000)
+    assert bare["blocked_now"] is True and bare["manual_hold"] is True
+
+
+def test_the_manual_switch_does_nothing_with_the_interlock_disabled(lg):
+    config = {"lg_interlock_enabled": False, "lg_manual_hold": True}
+    assert lg.planning_context(config, now_ts=1000) is None
+    assert lg.block_reason(config) is None
+
+
+def test_a_saved_reason_tells_the_manual_hold_from_an_appliance(lg):
+    manual = lg.block_reason({"lg_interlock_enabled": True, "lg_manual_hold": True})
+    assert manual == lg.MANUAL_HOLD_REASON and manual.startswith("LG ")
+    assert lg.is_manual_hold_reason(manual)
+    assert lg.is_manual_hold_reason(manual + "; smart charge left automatic mode, so no plug command was sent")
+    for other in (None, "", "waiting", "LG 240 V interlock: Dryer is ON / not confirmed OFF",
+                  # an appliance that happens to be named like the manual hold
+                  manual + " is ON / not confirmed OFF"):
+        assert not lg.is_manual_hold_reason(other)
