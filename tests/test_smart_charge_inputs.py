@@ -710,3 +710,116 @@ async def test_low_reserve_during_lg_hold_has_actionable_load_guidance(monitor, 
     assert plan.action == "off"
     assert any("pause" in warning.lower() for warning in plan.warnings or [])
     monitor.toggle.assert_awaited_once_with("test-plug", False)
+
+
+# ---------- the manual hold ("Hold charging now"), from the setting to the phone ----------
+MANUAL_HOLD_TITLE = 'Grid charging is on hold: "Hold charging now" is on.'
+
+
+def _plannable(monitor, monkeypatch):
+    """A forecast that reaches from now past sunrise, so the real planner plans."""
+    def build(**kw):
+        now, soc = kw["now_ts"], kw["starting_soc_pct"]
+        return {"ready": True, "charge_efficiency": 0.9, "forecast": [
+            {"ts": now + 3600 * (hour + 1), "duration_h": 1, "solar_w": 0 if hour < 8 else 300,
+             "load_w": 500, "predicted_soc": max(0.0, soc - (hour + 1) * 1.6)} for hour in range(30)]}
+    monkeypatch.setattr(monitor.forecaster, "build_forecast", build)
+
+
+def _advance(monitor, monkeypatch, ts):
+    """Move the clock, with fresh telemetry at the new time."""
+    monkeypatch.setattr(monitor.time, "time", lambda: ts)
+    monitor.state.last_status["soc_source_ts"] = ts - 1
+    monitor.state.battery_pack_meta_by_sn["MAIN"]["fetched_at"] = ts - 1
+
+
+def _manual_hold(monitor, on):
+    monitor.smart_charge.set_config({**monitor.smart_charge.get_config("MAIN"),
+                                     "lg_interlock_enabled": True, "lg_manual_hold": on}, device_sn="MAIN")
+
+
+async def test_a_manual_hold_is_told_as_the_switch_on_the_pages_and_the_phone(monitor, monkeypatch):
+    """Nothing stands in for the interlock here: the setting is saved, the
+    planner runs, and every page is built from the decision it saved."""
+    _plannable(monitor, monkeypatch)
+    await monitor._smart_charge_evaluate(device_sn="MAIN")
+    _manual_hold(monitor, True)
+    _advance(monitor, monkeypatch, NOW + 600)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "off" and plan.lg_protection["manual_hold"] is True
+    saved = monitor.state.energy.smart_charge_decision_inputs("MAIN", plan.decided_at)
+    assert saved["lg_protection"]["manual_hold"] is True
+    headline = {"state": "hold", "tone": "warn", "title": MANUAL_HOLD_TITLE,
+                "detail": "Charging stays off until you turn that off in Rules & plugs."}
+    page = monitor.api_v2_overview("MAIN")
+    assert page["headline"] == headline
+    assert page["laundry"]["blocked"] is True and page["laundry"]["manual_hold"] is True
+    started = next(event for event in page["activity"] if event["kind"] == "hold_start")
+    assert started == {"ts": NOW + 600, "kind": "hold_start",
+                       "title": 'Charging held: "Hold charging now" is on',
+                       "detail": "The plug stays off until you turn that off in Rules & plugs."}
+    # The phone: its summary, the lock-screen card and the alert say the same.
+    summary = monitor.api_app_summary()
+    assert summary["headline"] == headline and summary["until_ts"] is None
+    card = monitor.alerts.live_content(summary)
+    assert (card["state"], card["status"], card["title"]) == ("hold", "Grid charging on hold", MANUAL_HOLD_TITLE)
+    found = monitor.alerts.conditions(monitor._alert_facts(summary), monitor.alerts.default_config())
+    assert found["laundry_hold"].message == f"{headline['title']} {headline['detail']}"
+    assert not any("appliance" in warning.lower() for warning in plan.warnings or [])
+    # Switched off again: the list says what ended, and charging carries on.
+    _manual_hold(monitor, False)
+    _advance(monitor, monkeypatch, NOW + 1200)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.lg_protection["manual_hold"] is False and plan.lg_protection["blocked_now"] is False
+    page = monitor.api_v2_overview("MAIN")
+    assert page["headline"]["state"] != "hold" and page["laundry"]["manual_hold"] is False
+    ended = next(event for event in page["activity"] if event["kind"] == "hold_end")
+    assert ended == {"ts": NOW + 1200, "kind": "hold_end", "title": '"Hold charging now" ended',
+                     "detail": "Grid charging allowed again after 10 minutes on hold."}
+
+
+async def test_a_manual_hold_near_the_reserve_says_to_turn_it_off_not_to_pause_an_appliance(monitor, monkeypatch):
+    _plannable(monitor, monkeypatch)
+    monitor.state.last_status["battery_percent"] = 6
+    for pack in monitor.state.battery_packs_by_sn["MAIN"]:
+        pack["rb"] = 6
+    _manual_hold(monitor, True)
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert plan.action == "off" and plan.plan_feasible is False
+    assert ("Reserve at risk while the manual hold keeps charging OFF: "
+            "turn the manual hold off or reduce other loads.") in plan.warnings
+    assert not any("appliance" in warning.lower() or "LG holds" in warning for warning in plan.warnings)
+    headline = monitor.api_v2_overview("MAIN")["headline"]
+    assert headline == {
+        "state": "hold", "tone": "alert", "title": MANUAL_HOLD_TITLE,
+        "detail": ("The battery is on course to fall below the 10% reserve while it stays on. "
+                   "Turn it off in Rules & plugs, or reduce other loads.")}
+    summary = monitor.api_app_summary()
+    found = monitor.alerts.conditions(monitor._alert_facts(summary), monitor.alerts.default_config())
+    assert found["reserve_risk"].message == f"{headline['title']} {headline['detail']}"
+
+
+async def test_an_appliance_hold_near_the_reserve_keeps_its_guidance(monitor, monkeypatch):
+    """The same low battery held by a running appliance reads as it did."""
+    _plannable(monitor, monkeypatch)
+    monitor.state.last_status["battery_percent"] = 6
+    for pack in monitor.state.battery_packs_by_sn["MAIN"]:
+        pack["rb"] = 6
+    monkeypatch.setattr(monitor.lg_thinq, "planning_context", lambda *a, **kw: {
+        "expected_finish_ts": None, "charge_not_before_ts": None, "timing_uncertain": True,
+        "blocked_now": True, "manual_hold": False,
+        "appliances": [{"device_id": "dryer", "activity": "active"}]})
+    monkeypatch.setattr(monitor.lg_thinq, "block_reason",
+                        lambda cfg: "LG 240 V interlock: Dryer is ON / not confirmed OFF")
+    plan = await monitor._smart_charge_evaluate(device_sn="MAIN")
+    assert ("Reserve at risk while LG holds charging OFF: pause/defer the appliance "
+            "or reduce other loads. Charging waits for LG to confirm OFF; "
+            "the finish estimate is provisional.") in plan.warnings
+    assert ("Recent load telemetry is unavailable; the appliance-finish SOC uses "
+            "historical demand and may be optimistic. Reduce/defer loads near reserve.") in plan.warnings
+    assert not any("manual hold" in warning for warning in plan.warnings)
+    headline = monitor.api_v2_overview("MAIN")["headline"]
+    assert headline == {
+        "state": "hold", "tone": "alert", "title": "Grid charging is on hold while laundry runs.",
+        "detail": ("The battery is on course to fall below the 10% reserve before charging "
+                   "can resume. Pause the appliance or reduce other loads.")}

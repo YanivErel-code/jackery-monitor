@@ -590,3 +590,43 @@ def test_the_lock_screen_card_claims_nothing_on_old_numbers():
     # Plug off: old solar watts must not start a "Running on solar" card.
     assert alerts.live_content({**summary, "charging_now": False}) is None
     assert alerts.live_content({**summary, "charging_now": False}, final=True)["status"] == "No live data"
+
+
+# ---------- the manual hold ("Hold charging now") ----------
+def _manual_hold_headline(*, at_risk: bool) -> dict:
+    """The dashboard's headline while the manual switch holds charging."""
+    import ui_overview
+    low = 0.0 if at_risk else 40.0
+    snapshot = {"lg_protection": {"blocked_now": True, "manual_hold": True, "appliances": []},
+                "schedule_projection": {"reserve_soc_pct": 5.0, "plan_feasible": not at_risk,
+                                        "scheduled_min_soc_pct": low, "scheduled_sunrise_soc_pct": low}}
+    return ui_overview.headline(
+        mode="active", decision={"action": "off", "target_sunrise_soc_pct": 50.0}, snapshot=snapshot,
+        blocks=[], now=1795214100.0, plan={"type": "flat", "rate_per_kwh": 0.25}, tz=0, aliases={}, charging=False)
+
+
+def test_a_long_manual_hold_alert_names_the_switch_not_laundry(config):
+    headline = _manual_hold_headline(at_risk=False)
+    found = alerts.conditions(_facts(headline=headline, laundry={"blocked": True}), config)
+    assert list(found) == ["laundry_hold"]
+    held = found["laundry_hold"]
+    assert held.title == "Charging held for 2 hours" and held.delay_s == 120 * 60
+    assert held.message == ('Grid charging is on hold: "Hold charging now" is on. '
+                            "Charging stays off until you turn that off in Rules & plugs.")
+    assert "laundry" not in held.message and "appliance" not in held.message
+
+
+def test_a_manual_hold_that_risks_the_reserve_alerts_with_the_way_out(config):
+    headline = _manual_hold_headline(at_risk=True)
+    found = alerts.conditions(_facts(headline=headline, laundry={"blocked": True}), config)
+    assert set(found) == {"reserve_risk", "laundry_hold"}
+    message = ('Grid charging is on hold: "Hold charging now" is on. '
+               "The battery is on course to fall below the 5% reserve while it stays on. "
+               "Turn it off in Rules & plugs, or reduce other loads.")
+    assert found["reserve_risk"].message == message and found["laundry_hold"].message == message
+    assert found["reserve_risk"].priority == "high"
+
+
+def test_the_hold_alert_setting_covers_both_kinds_of_hold():
+    label = alerts.RULES["laundry_hold"][0]
+    assert "laundry" in label and "manual hold" in label

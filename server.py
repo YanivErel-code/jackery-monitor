@@ -3266,13 +3266,22 @@ async def _smart_charge_evaluate(record: bool = True,
     at_risk = (starting_soc <= reserve
                or (finish_soc is not None and finish_soc <= reserve)
                or (plan.scheduled_min_soc_pct is not None and plan.scheduled_min_soc_pct < reserve))
-    if blocked and at_risk:
+    # Held by the manual switch, not by an appliance: nothing is running, so
+    # there is no appliance to pause and no finish to wait for.
+    manual_hold = blocked and bool(lg_context.get("manual_hold"))
+    if manual_hold and at_risk:
+        warnings.append("Reserve at risk while the manual hold keeps charging OFF: "
+                        "turn the manual hold off or reduce other loads.")
+    elif blocked and at_risk:
         warnings.append("Reserve at risk while LG holds charging OFF: pause/defer the appliance "
                         "or reduce other loads. Charging waits for LG to confirm OFF; "
                         "the finish estimate is provisional.")
     elif starting_soc <= reserve:
         warnings.append("Battery is at or below reserve: reduce/defer large loads while charging recovers.")
-    if blocked and not plan.load_nowcast:
+    if manual_hold and not plan.load_nowcast:
+        warnings.append("Recent load telemetry is unavailable; the projection during the manual hold uses "
+                        "historical demand and may be optimistic. Reduce/defer loads near reserve.")
+    elif blocked and not plan.load_nowcast:
         warnings.append("Recent load telemetry is unavailable; the appliance-finish SOC uses "
                         "historical demand and may be optimistic. Reduce/defer loads near reserve.")
     elif blocked and finish_soc is not None and lg_context.get("soc_at_finish_basis") == "partial_recent_load_then_historical":
@@ -6035,6 +6044,10 @@ def api_v2_overview(device_sn: str | None = None):
     # or hold already under way at the start of that day keeps its real start.
     rows = state.energy.list_smart_charge_decisions(
         device_sn, limit=4000, since_ts=int(now) - 48 * 3600)
+    for row in rows:
+        # A hold by the "Hold charging now" switch is not a laundry hold; a
+        # saved decision keeps nothing of its hold but the reason.
+        row["manual_hold"] = lg_thinq.is_manual_hold_reason(row.get("reason"))
     decision = rows[0] if rows else None
     snapshot = (state.energy.smart_charge_decision_inputs(device_sn, decision["decided_at"])
                 if decision else None)

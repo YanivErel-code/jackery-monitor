@@ -363,6 +363,20 @@
     return ['ok', 'Charge check is ready', 'Each charge is confirmed by watching the battery take power.'];
   }
 
+  // The hold line among the checks: [tone, title, detail]. Pure
+  // (tests/dashboard_manual_hold.test.js). `l` is the overview's laundry
+  // block. A hold by the "Hold charging now" switch is not laundry: no
+  // appliance is running and nothing ends by itself.
+  function laundryCheck(l, clock) {
+    if (!l.enabled) return ['warn', 'Laundry hold is off', 'Charging is not paused while the washer or dryer runs.'];
+    if (l.blocked && l.manual_hold) return ['warn', 'Grid charging on hold: "Hold charging now" is on', 'Charging stays off until you turn that off in Rules & plugs.'];
+    if (l.blocked) return ['warn', 'Grid charging on hold for laundry', l.expected_finish_ts
+      ? 'Charging is held while ' + l.names + ' runs, expected to finish around ' + clock(l.expected_finish_ts) + '.'
+      : 'Charging is held while ' + l.names + ' runs.'];
+    if (l.monitoring_degraded) return ['warn', 'Laundry status is uncertain', 'The washer or dryer is not reporting reliably.'];
+    return ['ok', 'Laundry is clear', 'Charging is held whenever the washer or dryer runs.'];
+  }
+
   // The "Next charge" card when it is the periodic full charge to 100%:
   // { title, note } or null. Pure (tests/dashboard_full_charge.test.js).
   function fullChargeNext(p, clock) {
@@ -400,14 +414,7 @@
     $('stat-low').textContent = pct(p.no_charge_min_soc_pct ?? p.min_soc_pct);
     $('stat-sunrise').textContent = pct(p.sunrise_soc_pct);
 
-    const checks = [];
-    const l = o.laundry;
-    if (!l.enabled) checks.push(['warn', 'Laundry hold is off', 'Charging is not paused while the washer or dryer runs.']);
-    else if (l.blocked) checks.push(['warn', 'Grid charging on hold for laundry', l.expected_finish_ts
-      ? 'Charging is held while ' + l.names + ' runs, expected to finish around ' + clock(l.expected_finish_ts) + '.'
-      : 'Charging is held while ' + l.names + ' runs.']);
-    else if (l.monitoring_degraded) checks.push(['warn', 'Laundry status is uncertain', 'The washer or dryer is not reporting reliably.']);
-    else checks.push(['ok', 'Laundry is clear', 'Charging is held whenever the washer or dryer runs.']);
+    const checks = [laundryCheck(o.laundry, clock)];
     checks.push(verificationCheck(o.verification));
     const reserve = num(o.battery.reserve_pct), low = num(p.min_soc_pct);
     // Same test as the headline: the reserve is only at risk when the

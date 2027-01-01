@@ -438,12 +438,16 @@ def protection_warnings(config: dict, *, status: dict | None = None) -> list[str
     return list(dict.fromkeys(warnings))
 
 
+REASON_PREFIX = "LG 240 V interlock: "
+# What a decision made under the manual hold ("Hold charging now") is saved with.
+MANUAL_HOLD_REASON = REASON_PREFIX + "manual reservation keeps 240 V available"
+
+
 def block_reason(config: dict, *, status: dict | None = None) -> str | None:
     if not config.get("lg_interlock_enabled"):
         return None
-    prefix = "LG 240 V interlock: "
     if config.get("lg_manual_hold"):
-        return prefix + "manual reservation keeps 240 V available"
+        return MANUAL_HOLD_REASON
     selected = config.get("lg_device_ids") or []
     status = monitor.public_status() if status is None else status
     devices = {device["device_id"]: device for device in status["devices"]}
@@ -451,8 +455,18 @@ def block_reason(config: dict, *, status: dict | None = None) -> str | None:
         device = devices.get(device_id)
         if device and device.get("fresh") and device.get("activity") == "active":
             label = device.get("alias") or "Selected appliance"
-            return prefix + label + " is ON / not confirmed OFF"
+            return REASON_PREFIX + label + " is ON / not confirmed OFF"
     return None
+
+
+def is_manual_hold_reason(reason: Any) -> bool:
+    """Whether a saved decision was held by the manual switch, not by an appliance.
+
+    For the decision history, which keeps nothing of a hold but its reason.
+    Code that has the planning context reads its `manual_hold` instead."""
+    reason = str(reason or "")
+    # A later note may follow the reason after "; ".
+    return reason == MANUAL_HOLD_REASON or reason.startswith(MANUAL_HOLD_REASON + ";")
 
 
 def block_reason_for_host(host: str) -> str | None:
@@ -472,8 +486,12 @@ def planning_context(config: dict, *, now_ts: float) -> dict | None:
     status = monitor.public_status()
     reason = block_reason(config, status=status)
     warnings = protection_warnings(config, status=status)
+    # The manual switch ("Hold charging now") blocks by itself, whatever the
+    # appliances do, and nothing but turning it off ends the block.
+    manual_hold = bool(config.get("lg_manual_hold"))
     context = {
         "blocked_now": bool(reason),
+        "manual_hold": manual_hold,
         "reason": reason,
         "warnings": warnings,
         "monitoring_degraded": bool(warnings),
@@ -510,7 +528,7 @@ def planning_context(config: dict, *, now_ts: float) -> dict | None:
     ]
     if not reason:
         return context
-    if config.get("lg_manual_hold") or not selected or not status["configured"] or status["error"]:
+    if manual_hold or not selected or not status["configured"] or status["error"]:
         return context
     finishes = []
     for device_id in selected:

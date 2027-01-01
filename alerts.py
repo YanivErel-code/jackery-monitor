@@ -64,7 +64,8 @@ RULES: dict[str, tuple[str, dict[str, Any]]] = {
     "reserve_risk": ("Battery on course to fall below the reserve", {"enabled": True}),
     "charge_failed": ("Plug is on but the battery isn't charging", {"enabled": True}),
     "inverter_trip": ("AC output tripped on overload", {"enabled": True}),
-    "laundry_hold": ("Grid charging held by the washer or dryer for a long time",
+    # Any hold counts: an appliance running, or the "Hold charging now" switch.
+    "laundry_hold": ("Grid charging on hold for a long time (laundry or the manual hold)",
                      {"enabled": True, "after_min": 120}),
     "offline": ("Lost contact with the battery", {"enabled": True, "after_min": 15}),
     "backup_failed": ("Backup failed", {"enabled": True}),
