@@ -317,8 +317,11 @@ async def connect_device() -> bool:
 
 def _rescue_host_for(device_sn: str) -> str | None:
     """Kasa host to fire for a dead-man rescue: borrow the plug from the
-    user's enabled grid-ON automation rule for this device, so the UI
-    rule stays the single source of truth (no second config to drift)."""
+    user's enabled grid-ON automation rule for this device, or else the grid
+    plug smart charge runs, so there is no second config to drift. Smart charge
+    replaces such rules: without its plug the rescue had none to fire (main at
+    3% on 1 January 2027). Test and off mode leave that plug alone. A laundry or
+    manual hold on it still blocks the ON (kasa_client.set_state)."""
     try:
         for r in state.automation.list_rules():
             if not r.get("enabled", True) or r.get("action") != "on":
@@ -330,7 +333,91 @@ def _rescue_host_for(device_sn: str) -> str | None:
                 return r["kasa_host"]
     except Exception as e:
         log.debug("rescue: rule lookup failed: %s", e)
+    try:
+        cfg = smart_charge.get_config(device_sn)
+        if cfg.get("mode") == "active":
+            return cfg.get("kasa_device_host") or None
+    except Exception as e:
+        log.debug("rescue: smart charge lookup failed: %s", e)
     return None
+
+
+def _rescue_hold(device_sn: str, plan: smart_charge.Plan, cfg: dict[str, Any]) -> None:
+    """After a rescue the planner keeps the plug on until the main unit has
+    recovered, whatever it would do by its own plan (made from the SYSTEM's SOC,
+    which can look fine while the main unit is nearly empty)."""
+    st = state.rescue_by_sn.get(device_sn)
+    if (cfg["mode"] != "active" or plan.action == "on"
+            or not rescue.recovering(st, cfg.get("kasa_device_host"))):
+        return
+    plan.action = "on"
+    plan.reason = (f"emergency charge: the main unit is at {st.last_fresh_main:.0f}%; "
+                   f"charging until it is back at {rescue.CLEAR_SOC_PCT:.0f}%")
+    plan.remaining_charge_seconds = None        # the duration budget does not apply
+    plan.retained_charge_until_ts = None
+    plan.extension_active = False
+
+
+RESCUE_NO_PLUG_LOG_S = 600
+
+
+async def _rescue_tick(entries: dict[str, Any]) -> None:
+    """Dead-man rescue watchdog (2026-07-14 incident). Watches the MAIN unit's
+    battery_percent — the number on the device — NOT system SOC (the inverter
+    shuts down while system still reads ~12%, so a system-SOC trigger below that
+    is unfireable live). If a unit was last seen at or below
+    rescue.ARM_MAIN_SOC_PCT and then goes silent for rescue.STALE_FIRE_S, fire
+    its grid plug BLIND: the NAS, router, and plug are on the UPS, so the toggle
+    works while the unit itself is dark. Runs every tick against the newest
+    entries the bridge sent — their `ts` freezes at death, which is exactly the
+    silence signal we need, and it freezes too when the bridge itself is gone."""
+    rescue_now = time.time()
+    for r_sn, r_entry in entries.items():
+        if _is_home_device(r_sn):
+            continue
+        r_t = (r_entry or {}).get("telemetry") or {}
+        if r_t.get("measurement_suspect") or _measurement_suspect(r_sn):
+            continue
+        r_st = state.rescue_by_sn.setdefault(
+            r_sn, rescue.RescueState())
+        r_why = rescue.decide(
+            rescue_now, (r_entry or {}).get("ts"),
+            r_t.get("battery_percent"), r_st)
+        if not r_why:
+            continue
+        r_host = _rescue_host_for(r_sn)
+        if not r_host:
+            if rescue_now - r_st.last_no_plug_ts >= RESCUE_NO_PLUG_LOG_S:
+                r_st.last_no_plug_ts = rescue_now
+                log.warning("rescue watchdog: would fire (%s) for %s but neither "
+                            "an enabled grid-ON rule nor smart charge in active "
+                            "mode names a grid plug", r_why, r_sn)
+            continue
+        try:
+            await kasa_client.set_state(r_host, True)
+        except Exception as e:
+            # Don't latch — retry every tick until it lands.
+            log.warning("rescue watchdog: Kasa ON failed for %s "
+                        "(%s), retrying next tick: %s",
+                        r_sn, r_host, e)
+            continue
+        rescue.mark_fired(r_st, r_why, rescue_now, r_host)
+        log.warning(
+            "RESCUE FIRED (%s) for %s: main last seen %.0f%% "
+            "(%.0fs ago) -> %s ON",
+            r_why, r_sn, r_st.last_fresh_main or -1,
+            rescue_now - r_st.last_fresh_ts, r_host)
+        try:
+            state.energy.record_automation_fire(
+                rule_id="rescue-watchdog",
+                rule_name=f"Rescue watchdog ({r_why})",
+                action="on", kasa_host=r_host, jackery_sn=r_sn,
+                soc_at_fire=float(r_st.last_fresh_main or 0),
+                operator="<=",
+                threshold=rescue.ARM_MAIN_SOC_PCT,
+            )
+        except Exception as e:
+            log.debug("rescue firing audit write failed: %s", e)
 
 
 async def poll_loop() -> None:
@@ -660,62 +747,8 @@ async def poll_loop() -> None:
                     except Exception as e:
                         log.warning("automation evaluate failed: %s", e)
 
-                # Dead-man rescue watchdog (2026-07-14 incident). Watches
-                # the MAIN unit's battery_percent — the number on the
-                # device — NOT system SOC (the inverter shuts down while
-                # system still reads ~12%, so a system-SOC trigger below
-                # that is unfireable live). If a unit was last seen at or
-                # below rescue.ARM_MAIN_SOC_PCT and then goes silent for
-                # rescue.STALE_FIRE_S, fire its grid plug BLIND: the NAS,
-                # router, and plug are on the UPS, so the toggle works
-                # while the unit itself is dark. Runs every tick against
-                # the bridge's cached entries — their `ts` freezes at
-                # death, which is exactly the silence signal we need.
-                rescue_now = time.time()
-                for r_sn, r_entry in devs_telemetry.items():
-                    if _is_home_device(r_sn):
-                        continue
-                    r_t = (r_entry or {}).get("telemetry") or {}
-                    if r_t.get("measurement_suspect") or _measurement_suspect(r_sn):
-                        continue
-                    r_st = state.rescue_by_sn.setdefault(
-                        r_sn, rescue.RescueState())
-                    r_why = rescue.decide(
-                        rescue_now, (r_entry or {}).get("ts"),
-                        r_t.get("battery_percent"), r_st)
-                    if not r_why:
-                        continue
-                    r_host = _rescue_host_for(r_sn)
-                    if not r_host:
-                        log.warning("rescue watchdog: would fire (%s) for %s "
-                                    "but no enabled grid-ON rule provides a "
-                                    "plug host", r_why, r_sn)
-                        continue
-                    try:
-                        await kasa_client.set_state(r_host, True)
-                    except Exception as e:
-                        # Don't latch — retry every tick until it lands.
-                        log.warning("rescue watchdog: Kasa ON failed for %s "
-                                    "(%s), retrying next tick: %s",
-                                    r_sn, r_host, e)
-                        continue
-                    rescue.mark_fired(r_st, r_why, rescue_now)
-                    log.warning(
-                        "RESCUE FIRED (%s) for %s: main last seen %.0f%% "
-                        "(%.0fs ago) -> %s ON",
-                        r_why, r_sn, r_st.last_fresh_main or -1,
-                        rescue_now - r_st.last_fresh_ts, r_host)
-                    try:
-                        state.energy.record_automation_fire(
-                            rule_id="rescue-watchdog",
-                            rule_name=f"Rescue watchdog ({r_why})",
-                            action="on", kasa_host=r_host, jackery_sn=r_sn,
-                            soc_at_fire=float(r_st.last_fresh_main or 0),
-                            operator="<=",
-                            threshold=rescue.ARM_MAIN_SOC_PCT,
-                        )
-                    except Exception as e:
-                        log.debug("rescue firing audit write failed: %s", e)
+
+            await _rescue_tick((state.last_cloud_meta or {}).get("devices_telemetry") or {})
             bo.reset()
         except Exception as e:
             bo.record_failure()
@@ -3347,6 +3380,7 @@ async def _smart_charge_evaluate(record: bool = True,
                         + ("; this interval is excluded from drain learning."
                            if residual > 0 else "; the modeled drain may be too high."))
     plan.warnings = list(dict.fromkeys(warnings))
+    _rescue_hold(device_sn, plan, cfg)
     if reason := lg_thinq.block_reason(cfg):
         plan.action = "off"
         plan.reason = reason

@@ -652,7 +652,10 @@ together and includes HTTP/MQTT receipt provenance; receipt freshness does
 not establish when the device measured SOC or whether that reading is correct.
 
 Smart-charge test mode records decisions without toggling the grid plug;
-independent rescue and automation rules can still charge. Balance holds keep
+independent automation rules, and a rescue through such a rule's plug, can still
+charge. At 5% on the main unit the rescue turns on the plug of an enabled grid-ON
+rule, or the grid plug of smart charge when that is active, and smart charge then
+keeps it on until the main unit is back at 20%. A laundry or manual hold comes first. Balance holds keep
 solar diversion off, including already-off decisions that need no new toggle.
 The advisor correlates these records with measured AC input before attributing
 forecast misses or recommending changes. It treats unresolved SOC/power
