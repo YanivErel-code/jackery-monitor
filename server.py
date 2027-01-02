@@ -61,8 +61,10 @@ import kasa_client
 import kasa_creds
 import lg_thinq
 import lg_thinq_routes
+import live_feed
 import location as device_location
 import rescue
+import safe_log
 import settings as user_settings
 import smart_charge
 import solar_charge
@@ -81,8 +83,7 @@ from device_client import (
 from energy_db import EnergyDB
 from kasa_devices import KasaRegistry
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+safe_log.install("%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("jackery-monitor")
 # An install link's path carries its token: never in the access log.
 logging.getLogger("uvicorn.access").addFilter(app_update.RedactLinkTokens())
@@ -176,6 +177,7 @@ class AppState:
         self.history_hydrated: bool = False
         self.connection_status = "disconnected"   # disconnected | scanning | connecting | connected | error
         self.connection_error: str | None = None
+        self.no_readings_shown = False   # open pages were told that readings stopped
         self.low_battery_alerted = False
         # Edge-triggered flag for the cloud-stalled alert. Fires the first
         # time we detect cloud telemetry has been stale beyond
@@ -718,6 +720,10 @@ async def poll_loop() -> None:
         except Exception as e:
             bo.record_failure()
             log.exception("Poll loop error: %s", e)
+        try:
+            await _tell_pages_about_readings()
+        except Exception:
+            log.exception("open pages could not be told about missing readings")
 
         # Re-read each iteration so a settings change applies on the next
         # cycle (instead of at restart).
@@ -810,8 +816,46 @@ def _data_stuck(device_sn: str | None) -> dict[str, float | None] | None:
     return {"since": since or unchanged, "last_real_ts": last_real or unchanged}
 
 
-def _data_stuck_text(stuck: dict[str, float | None]) -> str:
+def _no_readings(now: float) -> dict[str, Any] | None:
+    """When no reading at all has come in for a while, whatever the cause: the
+    bridge does not answer, or the poll loop fails. A missed poll changes nothing
+    else, so without this the last reading stays on the screen as if it were live
+    (19 hours on 31 December 2026) and the "lost contact" alert is never sent."""
+    last = state.last_update_ts
+    if state.backend == "mock" or not last or now - last < live_feed.QUIET_S:
+        return None
+    return {"since": last, "last_real_ts": last, "cause": "no_readings"}
+
+
+def _shown_stuck(device_sn: str | None) -> dict[str, Any] | None:
+    """What the screen and the alerts are told about old readings. For display
+    only: charging decisions and learning have their own checks."""
+    lost, stuck = _no_readings(time.time()), _data_stuck(device_sn)
+    if lost and stuck:
+        # The cloud was repeating itself before contact was lost.
+        return {**lost, "since": stuck["since"] or lost["since"],
+                "last_real_ts": stuck["last_real_ts"] or lost["last_real_ts"]}
+    return lost or stuck
+
+
+async def _tell_pages_about_readings() -> None:
+    """Pages get a message with each reading. When those stop, they need one that says so."""
+    lost = _no_readings(time.time()) is not None
+    if lost == state.no_readings_shown:
+        return
+    state.no_readings_shown = lost
+    if lost:
+        log.warning("No readings from the battery for %.0f s", time.time() - (state.last_update_ts or 0))
+    else:
+        log.info("Readings from the battery are back")
+    await broadcast_status("status")
+
+
+def _data_stuck_text(stuck: dict[str, Any]) -> str:
     last = stuck.get("last_real_ts")
+    if stuck.get("cause") == "no_readings" and last:
+        return ("No live readings since "
+                f"{ui_overview.reading_time(last, time.time(), device_location.get_tz_offset() or 0)}.")
     if not last:
         return "Jackery's cloud is stuck. The readings here are old."
     when = ui_overview.reading_time(last, time.time(), device_location.get_tz_offset() or 0)
@@ -1488,7 +1532,7 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         "energy": energy,
         "inverter_watchdog": watchdog_state,
     }
-    stuck = _data_stuck(view_sn) if telemetry else None
+    stuck = _shown_stuck(view_sn) if telemetry else None
     if stuck is None and telemetry and telemetry.get("measurement_suspect"):
         stuck = {"since": None, "last_real_ts": None}
     if stuck:
@@ -6069,7 +6113,7 @@ def api_v2_overview(device_sn: str | None = None):
         activity_since=now - 24 * 3600,
         full_charge=_full_charge_public(device_sn),
         full_charge_events=_full_charge_events(device_sn, now),
-        data_stuck=_data_stuck(device_sn))
+        data_stuck=_shown_stuck(device_sn))
     # Lets an open page notice a deploy and reload itself.
     return {**overview, "ui_build": ui_build()}
 
@@ -8084,4 +8128,5 @@ if __name__ == "__main__":
 
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "0.0.0.0")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # No log setup of uvicorn's own: its lines go through safe_log like all others.
+    uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)

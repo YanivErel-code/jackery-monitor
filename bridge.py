@@ -63,13 +63,12 @@ from pathlib import Path
 
 from Crypto.Cipher import AES
 
+import safe_log
 from frozen_telemetry import FrozenTelemetryDetector
 from live_feed import LiveFeedMonitor
+from loop_guard import LoopGuard
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s bridge: %(message)s",
-)
+safe_log.install("%(asctime)s %(levelname)s bridge: %(message)s")
 log = logging.getLogger("bridge")
 
 HOST = os.environ.get("BRIDGE_HOST", "127.0.0.1")
@@ -1783,6 +1782,9 @@ async def main() -> None:
     # added later via the set_credentials RPC, the watchdog will kick in
     # without needing a server restart.
     bg.append(asyncio.create_task(cloud_watchdog_loop(), name="cloud_watchdog"))
+    bg.append(asyncio.create_task(
+        LoopGuard(os.path.join(os.path.dirname(_creds_file_path()) or ".", "bridge-freeze.txt")).run(),
+        name="loop_guard"))
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

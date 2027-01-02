@@ -173,6 +173,10 @@
   // What the connection adds to "Needs attention", or null. Pure.
   function connectionNote(status) {
     if (!status || status.connection_status === 'connected') return null;
+    if (status.data_stuck && status.data_stuck.cause === 'no_readings') {
+      return ['alert', 'No live readings', (status.connection_error || '') +
+        ' The levels, power and cost on this page are from before then. Automatic charging waits until readings are back.'];
+    }
     if (status.data_stuck) return ['warn', 'Jackery’s cloud is stuck', (status.connection_error || '') +
       ' The levels, power and cost on this page are from before then. The app does not learn from readings of this time.'];
     return ['alert', 'Not connected to the Jackery', status.connection_error || 'Readings on this page may be out of date.'];
