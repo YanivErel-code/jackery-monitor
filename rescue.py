@@ -45,6 +45,8 @@ class RescueState:
     # Set by the runner for observability (/api debug), not by decide().
     last_fire_reason: str | None = None
     last_fire_ts: float = 0.0
+    last_no_plug_ts: float = 0.0      # when it was last logged that there is no plug
+    host: str | None = None           # the plug the last fire turned on
 
     def to_dict(self) -> dict:
         return {
@@ -96,8 +98,18 @@ def decide(now: float, telemetry_ts: float | None,
     return None
 
 
-def mark_fired(st: RescueState, reason: str, now: float | None = None) -> None:
+def recovering(st: RescueState | None, host: str | None) -> bool:
+    """The rescue turned this plug on and decide() has not seen the main unit
+    back at CLEAR_SOC_PCT (it ends `fired` then): nobody may end the charge yet.
+    Ended earlier it would be a short run, and the latch would keep the rescue
+    from starting another."""
+    return bool(st and st.fired and host and st.host == host)
+
+
+def mark_fired(st: RescueState, reason: str, now: float | None = None,
+               host: str | None = None) -> None:
     """Latch after a SUCCESSFUL Kasa toggle."""
+    st.host = host
     st.fired = True
     st.last_fire_reason = reason
     st.last_fire_ts = float(now if now is not None else time.time())
