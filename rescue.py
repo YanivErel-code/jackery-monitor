@@ -99,11 +99,11 @@ def decide(now: float, telemetry_ts: float | None,
 
 
 def recovering(st: RescueState | None, host: str | None) -> bool:
-    """The rescue turned this plug on and the main unit is not back at
-    CLEAR_SOC_PCT: nobody may end the charge yet. Ended earlier it would be a
-    short run, and the latch would keep the rescue from starting another."""
-    return bool(st and st.fired and host and st.host == host
-                and st.last_fresh_main is not None and st.last_fresh_main < CLEAR_SOC_PCT)
+    """The rescue turned this plug on and decide() has not seen the main unit
+    back at CLEAR_SOC_PCT (it ends `fired` then): nobody may end the charge yet.
+    Ended earlier it would be a short run, and the latch would keep the rescue
+    from starting another."""
+    return bool(st and st.fired and host and st.host == host)
 
 
 def mark_fired(st: RescueState, reason: str, now: float | None = None,
