@@ -38,6 +38,15 @@ test('a stuck cloud is not reported as a lost connection', () => {
   assert.equal(note({ connection_status: 'error' })[1], 'Not connected to the Jackery');
 });
 
+test('readings that stopped are not blamed on the cloud', () => {
+  const lost = fn('connectionNote')({ connection_status: 'error', data_stuck: { last_real_ts: 5, cause: 'no_readings' },
+    connection_error: 'No live readings since 10:22 PM.' });
+  assert.equal(lost[0], 'alert');
+  assert.equal(lost[1], 'No live readings');
+  assert.match(lost[2], /since 10:22 PM\. The levels/);
+  assert.doesNotMatch(lost[1] + lost[2], /cloud/);
+});
+
 test('the charge check does not claim to be ready without readings', () => {
   const check = fn('verificationCheck');
   assert.equal(check({ status: 'telemetry_unavailable' })[0], 'warn');

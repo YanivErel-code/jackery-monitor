@@ -256,6 +256,12 @@ def headline(*, mode: str, decision: dict | None, snapshot: dict, blocks: list[d
     """
     if data_stuck:
         last = _num(data_stuck.get("last_real_ts"))
+        if data_stuck.get("cause") == "no_readings" and last:
+            return {"state": "data_stuck", "tone": "alert",
+                    "title": f"No live readings since {reading_time(last, now, tz)}.",
+                    "detail": ("The grid plug is on, but charging can't be confirmed from here. " if charging else "")
+                              + "The level shown is from then. The battery's own screen shows its real "
+                                "level. Automatic charging waits until readings are back."}
         return {"state": "data_stuck", "tone": "warn",
                 "title": "Jackery's cloud is stuck."
                          + (f" Last real reading {reading_time(last, now, tz)}." if last else ""),
